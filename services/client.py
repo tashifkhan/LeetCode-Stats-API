@@ -4,7 +4,7 @@ import httpx
 import asyncio
 from fastapi import HTTPException
 
-from core.runtime import http_client, remaining
+from core.runtime import http_client, mark_partial, remaining
 from core.source import source
 
 from config import Config
@@ -50,7 +50,31 @@ class LeetCodeAPI:
         }
         """
         
-        return await LeetCodeAPI._make_request(query, username)
+        json_data, error = await LeetCodeAPI._make_request(query, username)
+        if error:
+            return None, error
+
+        data = json_data.get("data") or {}
+        history = data.get("userContestRankingHistory") or []
+        if data.get("userContestRanking") or not any(h.get("attended") for h in history if h):
+            return json_data, None
+
+        # New contestants have a provisional rating before they get a ranking.
+        # It is a separate request so that losing this field cannot break contests.
+        base_query = """
+        query getUserContestBaseRating($username: String!) {
+            userContestBaseRating(username: $username) {
+                rating
+                attendedContestsCount
+            }
+        }
+        """
+        base_data, base_error = await LeetCodeAPI._make_request(base_query, username)
+        if base_error:
+            mark_partial()
+            return json_data, None
+        base = (base_data.get("data") or {}).get("userContestBaseRating")
+        return {**json_data, "data": {**data, "userContestBaseRating": base}}, None
     
     @staticmethod
     async def fetch_user_profile(username):

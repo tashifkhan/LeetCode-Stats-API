@@ -158,11 +158,13 @@ class ResponseDecoder:
                 )
             
             if contest_ranking is None:
+                base = data.get("userContestBaseRating") or {}
+                attended = sum(entry.attended for entry in history_entries)
                 return ContestRankingResponse(
                     status="success",
                     message="retrieved",
-                    attendedContestsCount=sum(entry.attended for entry in history_entries),
-                    rating=0,
+                    attendedContestsCount=base.get("attendedContestsCount") or attended,
+                    rating=base.get("rating") or 0,
                     globalRanking=0,
                     totalParticipants=0,
                     topPercentage=0.0,

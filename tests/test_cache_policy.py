@@ -188,7 +188,7 @@ def test_real_404_negative_hit_and_error_svg_are_no_store(monkeypatch):
     for response in (not_found, negative, svg):
         assert response.headers.get_list("cache-control") == ["no-store"]
         assert response.headers.get_list("cdn-cache-control") == ["no-store"]
-    assert not any(key.startswith("cache:v4:") for key in stored)
+    assert not any(key.startswith("cache:v5:") for key in stored)
 
 
 def test_rate_limited_response_sets_both_no_store_headers(monkeypatch):

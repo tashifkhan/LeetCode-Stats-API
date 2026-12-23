@@ -7,6 +7,7 @@ import httpx
 from app import app
 from core import middleware, runtime
 from core.rate_limit import RateLimitResult
+from models.stats import StatsResponse
 from services import canonical_mapper
 from services.decoders.common import ResponseDecoder
 
@@ -184,6 +185,45 @@ class ContestEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["data"], {"current": None, "max": None, "history": []})
 
+    def provisional(self, base_response):
+        contests = self.unrated([history_entry("Weekly Contest 532", rating=1500.0, ranking=0)])
+        return lambda query: base_response if "userContestBaseRating" in query else contests(query)
+
+    async def test_new_contestant_gets_the_provisional_rating(self):
+        upstream = self.provisional(httpx.Response(200, json={"data": {
+            "userContestBaseRating": {"rating": 1480.0, "attendedContestsCount": 1}}}))
+
+        body = (await self.get("/alice/contests", upstream)).json()
+        self.assertEqual(body["rating"], 1480.0)
+        self.assertEqual((body["data"]["rating"], body["data"]["maxRating"], body["data"]["count"]), (1480.0, 1480.0, 1))
+        self.assertIsNone(body["data"]["history"][0]["rating"])
+        self.assertNotIn("meta", body)
+        body = (await self.get("/alice/rating", upstream)).json()
+        self.assertEqual(body["data"], {"current": 1480.0, "max": 1480.0, "history": []})
+
+    async def test_failed_provisional_rating_keeps_contests_and_is_not_cached(self):
+        response = await self.get("/alice/contests", self.provisional(httpx.Response(400, json={"errors": []})))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"]["count"], 1)
+        self.assertIsNone(response.json()["data"]["rating"])
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
+    async def test_topics_and_summary_do_not_hide_failures(self):
+        profile = {"data": {"allQuestionsCount": [], "matchedUser": {
+            "username": "alice", "profile": {}, "submitStats": {"totalSubmissionNum": [], "acSubmissionNum": []}}}}
+
+        def upstream(query):
+            if "getUserProfile" in query:
+                return httpx.Response(200, json=profile)
+            return httpx.Response(500, text="down")
+
+        self.assertEqual((await self.get("/alice/topics", upstream)).status_code, 502)
+        with patch("routes.summary.fetch_user_stats", return_value=(StatsResponse.error("success", "retrieved"), None)):
+            response = await self.get("/alice", upstream)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["meta"]["source"]["status"], "partial")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
     async def test_user_without_contests(self):
         response = await self.get("/alice/contests", self.unrated([]))
         self.assertEqual(response.status_code, 200)
@@ -201,7 +241,7 @@ class ContestEndpointTests(unittest.IsolatedAsyncioTestCase):
                 "data": {"matchedUser": None, **data},
             })
 
-        for path in ("/nobody/contests", "/nobody/rating"):
+        for path in ("/nobody/contests", "/nobody/rating", "/nobody/topics"):
             with self.subTest(path=path):
                 self.assertEqual((await self.get(path, upstream)).status_code, 404)
 
