@@ -122,8 +122,9 @@ def _query_string(request: Request) -> str:
 def _cache_key(platform: str, request: Request) -> str:
     raw = f"{request.method}:{request.url.path}:{_query_string(request)}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    # v4 also invalidates entries written without expires_at.
-    return f"cache:v4:{platform}:{digest}"
+    # Bump the version when a fix makes stored bodies wrong. v5 drops contest
+    # counts and ratings stored before unrated users were handled.
+    return f"cache:v5:{platform}:{digest}"
 
 
 def _is_invalid_user(status_code: int, body: bytes) -> bool:

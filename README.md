@@ -125,7 +125,7 @@ Returns:
 }
 ```
 
-A user LeetCode has not rated yet gets a `200` with `rating` and `globalRanking` set to `0` at the top level and `null` under `data`. `attendedContestsCount` then counts the attended entries in `contestHistory`.
+New contestants have no global ranking yet. For them `rating` is LeetCode's provisional rating and `globalRanking` is `0` at the top level and `null` under `data`. If LeetCode has no provisional rating either, `rating` is also `0` and `null`.
 
 LeetCode can also list a contest as attended without rating it. Those entries have `ranking: 0` in `contestHistory`, where `rating` is only the 1500 default or the previous rating and `problemsSolved` is `0`. In `data.history` all three fields are `null`, and `/{username}/rating` leaves the entry out.
 

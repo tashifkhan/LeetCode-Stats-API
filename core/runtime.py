@@ -34,6 +34,13 @@ def remaining(default=6.0):
     return max(0.001, current.deadline - time.monotonic()) if current else default
 
 
+def mark_partial():
+    """Note that part of this answer failed to load, so no cache keeps it."""
+    current = state.get()
+    if current:
+        current.meta.setdefault("source", {"status": "partial"})
+
+
 @asynccontextmanager
 async def http_client():
     current = state.get()
