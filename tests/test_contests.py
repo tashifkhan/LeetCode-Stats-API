@@ -5,7 +5,7 @@ from unittest.mock import patch
 import httpx
 
 from app import app
-from core import runtime
+from core import middleware, runtime
 from core.rate_limit import RateLimitResult
 from services import canonical_mapper
 from services.decoders.common import ResponseDecoder
@@ -204,6 +204,21 @@ class ContestEndpointTests(unittest.IsolatedAsyncioTestCase):
         for path in ("/nobody/contests", "/nobody/rating"):
             with self.subTest(path=path):
                 self.assertEqual((await self.get(path, upstream)).status_code, 404)
+
+    async def test_private_calendar_is_403_and_not_a_missing_user(self):
+        def upstream(query):
+            return httpx.Response(200, json={
+                "errors": [{"message": "no permission to check the calendar."}],
+                "data": {"matchedUser": None},
+            })
+
+        with patch("core.middleware._is_invalid_user", wraps=middleware._is_invalid_user) as invalid:
+            response = await self.get("/alice/heatmap", upstream)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["message"], "submission calendar is private")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        # A positive result would block every endpoint for this user.
+        self.assertFalse(invalid(*invalid.call_args.args))
 
     async def test_upstream_failure_is_502(self):
         for path in ("/alice/contests", "/alice/rating"):

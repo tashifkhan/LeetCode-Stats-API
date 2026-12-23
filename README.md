@@ -315,6 +315,7 @@ This provides an interactive documentation page with detailed information about 
 The API returns appropriate HTTP status codes:
 
 - `200 OK`: Request successful
+- `403 Forbidden`: The user has made their submission calendar private (`/heatmap` only)
 - `404 Not Found`: User not found
 - `429 Too Many Requests`: Rate limit exceeded
 - `500 Internal Server Error`: Server-side error

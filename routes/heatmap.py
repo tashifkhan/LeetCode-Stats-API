@@ -3,10 +3,12 @@ from datetime import date, datetime, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Query
+from fastapi.responses import JSONResponse
 
 from models.heatmap import HeatmapResponse
 from models.canonical import make_envelope
 from services import canonical_mapper
+from services.client import PRIVATE_CALENDAR
 from services.heatmap import get_user_heatmap as fetch_user_heatmap
 from services.heatmap_window import normalize_view, window_heatmap
 
@@ -79,13 +81,16 @@ async def get_user_heatmap(
 
     if error:
         error_response = HeatmapResponse.error("error", error)
-        return make_envelope(
+        envelope = make_envelope(
             username,
             None,
             legacy=asdict(error_response),
             status="error",
             message=error,
         )
+        if error == PRIVATE_CALENDAR:
+            return JSONResponse(envelope, status_code=403)
+        return envelope
 
     data = window_heatmap(canonical_mapper.heatmap_from(heatmap_response), view, year)
     legacy = _window_heatmap(asdict(heatmap_response), view, year)
