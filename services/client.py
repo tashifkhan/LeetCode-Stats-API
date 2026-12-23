@@ -19,6 +19,9 @@ class LeetCodeAPI:
     async def fetch_contest_ranking(username):
         query = """
         query getUserContestRanking($username: String!) {
+            matchedUser(username: $username) {
+                username
+            }
             userContestRanking(username: $username) {
                 attendedContestsCount
                 rating

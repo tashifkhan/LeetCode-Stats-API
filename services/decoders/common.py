@@ -130,17 +130,10 @@ class ResponseDecoder:
         try:
             data = json_data["data"]
             
-            # Check if user has contest data
-            if data["userContestRanking"] is None:
-                return ContestRankingResponse.error("error", "user has no contest history")
-            
+            # LeetCode sends null until a user has a rated contest. That is a
+            # valid answer, and the history can still list contests they joined.
             contest_ranking = data["userContestRanking"]
             contest_history = data.get("userContestRankingHistory") or []
-            
-            # Process badge info
-            badge = None
-            if contest_ranking.get("badge"):
-                badge = ContestBadge(name=contest_ranking["badge"]["name"])
             
             # Process contest history
             history_entries = []
@@ -164,6 +157,23 @@ class ResponseDecoder:
                     )
                 )
             
+            if contest_ranking is None:
+                return ContestRankingResponse(
+                    status="success",
+                    message="retrieved",
+                    attendedContestsCount=sum(entry.attended for entry in history_entries),
+                    rating=0,
+                    globalRanking=0,
+                    totalParticipants=0,
+                    topPercentage=0.0,
+                    badge=None,
+                    contestHistory=history_entries,
+                )
+
+            badge = None
+            if contest_ranking.get("badge"):
+                badge = ContestBadge(name=contest_ranking["badge"]["name"])
+
             # Calculate top percentage with proper rounding
             top_percentage = 0.0
             if contest_ranking["globalRanking"] > 0 and contest_ranking["totalParticipants"] > 0:

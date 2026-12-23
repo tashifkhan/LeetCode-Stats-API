@@ -125,6 +125,10 @@ Returns:
 }
 ```
 
+A user LeetCode has not rated yet gets a `200` with `rating` and `globalRanking` set to `0` at the top level and `null` under `data`. `attendedContestsCount` then counts the attended entries in `contestHistory`.
+
+LeetCode can also list a contest as attended without rating it. Those entries have `ranking: 0` in `contestHistory`, where `rating` is only the 1500 default or the previous rating and `problemsSolved` is `0`. In `data.history` all three fields are `null`, and `/{username}/rating` leaves the entry out.
+
 ### Get User Profile
 
 ```
@@ -314,6 +318,7 @@ The API returns appropriate HTTP status codes:
 - `404 Not Found`: User not found
 - `429 Too Many Requests`: Rate limit exceeded
 - `500 Internal Server Error`: Server-side error
+- `502 Bad Gateway`: LeetCode failed or sent an invalid response
 
 Error responses follow this format:
 
