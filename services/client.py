@@ -9,6 +9,8 @@ from core.source import source
 
 from config import Config
 
+PRIVATE_CALENDAR = "submission calendar is private"
+
 
 class LeetCodeAPI:
     @staticmethod
@@ -19,6 +21,9 @@ class LeetCodeAPI:
     async def fetch_contest_ranking(username):
         query = """
         query getUserContestRanking($username: String!) {
+            matchedUser(username: $username) {
+                username
+            }
             userContestRanking(username: $username) {
                 attendedContestsCount
                 rating
@@ -252,8 +257,11 @@ class LeetCodeAPI:
                 matched_missing = "matchedUser" in (data.get("data") or {}) and data["data"]["matchedUser"] is None
                 if errors:
                     messages = " ".join(str((e or {}).get("message", "")) for e in errors if isinstance(e, dict)).lower()
-                    if matched_missing or "does not exist" in messages:
+                    if "does not exist" in messages:
                         raise HTTPException(404, "user does not exist")
+                    # LeetCode also nulls matchedUser here, but the user is real.
+                    if "no permission to check the calendar" in messages:
+                        raise HTTPException(403, PRIVATE_CALENDAR)
                     raise HTTPException(502, "LeetCode GraphQL request failed")
                 if matched_missing:
                     raise HTTPException(404, "user does not exist")

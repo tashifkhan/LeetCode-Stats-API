@@ -78,14 +78,16 @@ def stats_from(stats_response, topics: List[TopicCount]) -> Stats:
 def contests_from(contest_response) -> Contests:
     if contest_response is None:
         return Contests()
+    # LeetCode gives an attended contest ranking 0 when it did not rate the user.
+    # Its rating (1500 or the previous rating) and solved count (0) are placeholders.
     history = [
         ContestHistoryItem(
             name=entry.contest.title,
             date=_ts_to_date(entry.contest.startTime),
             timestamp=entry.contest.startTime,
-            rating=entry.rating,
-            ranking=entry.ranking,
-            problemsSolved=entry.problemsSolved,
+            rating=entry.rating if entry.ranking else None,
+            ranking=entry.ranking or None,
+            problemsSolved=entry.problemsSolved if entry.ranking else None,
             totalProblems=entry.totalProblems,
         )
         for entry in contest_response.contestHistory
@@ -98,7 +100,7 @@ def contests_from(contest_response) -> Contests:
         maxRating=max_rating,
         rank=contest_response.badge.name if contest_response.badge else None,
         globalRanking=contest_response.globalRanking or None,
-        topPercentage=contest_response.topPercentage,
+        topPercentage=contest_response.topPercentage or None,
         history=history,
     )
 
@@ -174,12 +176,6 @@ async def build_stats(username: str) -> Stats:
 async def build_contests(username: str) -> Contests:
     response, _ = await LeetCodeService.get_contest_ranking(username)
     return contests_from(response)
-
-
-async def build_rating(username: str, contests: Optional[Contests] = None) -> Rating:
-    if contests is None:
-        contests = await build_contests(username)
-    return rating_from(contests)
 
 
 async def build_heatmap(username: str) -> Heatmap:
