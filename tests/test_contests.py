@@ -1,6 +1,6 @@
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -148,7 +148,7 @@ class ContestEndpointTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(runtime.httpx, "AsyncClient", lambda **kwargs: real_client(transport=transport)),
             patch("core.middleware.redis_enabled", return_value=True),
-            patch("core.middleware.get_json", nothing),
+            patch("core.middleware.get_json_many", AsyncMock(return_value=[None, None])),
             patch("core.middleware.set_json", nothing),
             patch("core.middleware.CacheRateLimitMiddleware._check_limits", allowed),
             patch("core.source.redis_enabled", return_value=False),

@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from app import app  # noqa: E402
 from core import cache, source as source_mod  # noqa: E402
 from core import runtime  # noqa: E402
-from core.runtime import RequestState, state  # noqa: E402
+from core.runtime import RequestState, run_deferred, state  # noqa: E402
 from services import canonical_mapper  # noqa: E402
 from services.client import LeetCodeAPI  # noqa: E402
 
@@ -79,7 +79,7 @@ class RequestDeadlineTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(60)
 
         with patch("core.middleware.redis_enabled", return_value=True), patch(
-            "core.middleware.get_json", side_effect=stalled
+            "core.middleware.get_json_many", side_effect=stalled
         ):
             response = await self.request("/alice/profile")
         self.assertEqual(response.status_code, 504)
@@ -111,7 +111,9 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         async with graphql_client(handler) as client:
             token = state.set(RequestState(time.monotonic() + 5, client))
             try:
-                return await coro_factory(), state.get()
+                result = await coro_factory()
+                await run_deferred(state.get())  # the middleware does this after the response
+                return result, state.get()
             finally:
                 state.reset(token)
 

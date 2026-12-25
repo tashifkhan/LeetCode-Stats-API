@@ -6,6 +6,7 @@ import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import httpx
 from starlette.responses import JSONResponse
@@ -18,12 +19,18 @@ logger = logging.getLogger("stats_api")
 REQUEST_BUDGET_SECONDS = 8.0
 
 
+# Time for store writes when a request used its whole budget. Telemetry still
+# has to fit after this and before Vercel's 10s limit.
+DEFERRED_GRACE_SECONDS = 0.5
+
+
 @dataclass
 class RequestState:
     deadline: float
     client: httpx.AsyncClient
     tasks: dict = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
+    deferred: list = field(default_factory=list)
 
 
 state: ContextVar[RequestState | None] = ContextVar("stats_request", default=None)
@@ -41,13 +48,44 @@ def mark_partial():
         current.meta.setdefault("source", {"status": "partial"})
 
 
+@lru_cache(maxsize=1)
+def ssl_context():
+    """Loading the CA bundle is most of the cost of a new client, so do it once."""
+    return httpx.create_ssl_context()
+
+
+async def defer(job):
+    """Run ``job`` after the response is sent, or now when outside a request."""
+    current = state.get()
+    if current is None:
+        await job()
+    else:
+        current.deferred.append(job)
+
+
+async def run_deferred(current):
+    """Finish store writes the caller did not have to wait for."""
+    jobs, current.deferred = current.deferred, []
+    if not jobs:
+        return
+    now = time.monotonic()
+    current.deadline = max(current.deadline, now + DEFERRED_GRACE_SECONDS)
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(job() for job in jobs), return_exceptions=True),
+            current.deadline - now,
+        )
+    except asyncio.TimeoutError:
+        logger.warning("deferred store writes timed out count=%s", len(jobs))
+
+
 @asynccontextmanager
 async def http_client():
     current = state.get()
     if current:
         yield current.client
     else:
-        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True, verify=ssl_context()) as client:
             yield client
 
 
@@ -69,7 +107,7 @@ class RequestBudgetMiddleware:
             return await self.app(scope, receive, send)
         seconds = self.seconds if self.seconds is not None else REQUEST_BUDGET_SECONDS
         started, sent, status = time.monotonic(), False, 500
-        async with httpx.AsyncClient(timeout=min(4.0, seconds), follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=min(4.0, seconds), follow_redirects=True, verify=ssl_context()) as client:
             current = RequestState(started + seconds, client)
             token = state.set(current)
 
@@ -101,5 +139,6 @@ class RequestBudgetMiddleware:
                     task.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+                await run_deferred(current)
                 state.reset(token)
                 logger.info("request route=%s status=%s elapsed_ms=%s", getattr(scope.get("route"), "path", "unmatched"), status, int((time.monotonic() - started) * 1000))
