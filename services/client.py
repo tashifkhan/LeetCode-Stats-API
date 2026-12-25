@@ -10,6 +10,15 @@ from core.source import source
 from config import Config
 
 PRIVATE_CALENDAR = "submission calendar is private"
+YEAR_RETRY_CONCURRENCY = 4
+
+
+class IncompleteYears(HTTPException):
+    """Some years of a batch are missing. ``found`` holds the rest."""
+
+    def __init__(self, found):
+        super().__init__(502, "Incomplete LeetCode calendar")
+        self.found = found
 
 
 class LeetCodeAPI:
@@ -176,49 +185,22 @@ class LeetCodeAPI:
         }
         """
 
-        json_data, error = await LeetCodeAPI._make_request(base_query, username)
+        json_data, error = await LeetCodeAPI._make_request(
+            base_query, username, validate=LeetCodeAPI._has_base_calendar
+        )
         if error:
             return None, error
 
-        matched = (json_data.get("data") or {}).get("matchedUser")
-        if not matched:
-            return None, "user does not exist"
-
-        merged = {}
-
-        def _merge(cal):
-            if not cal:
-                return
-            try:
-                parsed = json.loads(cal) if isinstance(cal, str) else cal
-            except (ValueError, TypeError):
-                return
-            for timestamp, count in (parsed or {}).items():
-                merged[str(timestamp)] = int(count)
-
-        user_calendar = matched.get("userCalendar") or {}
-        _merge(user_calendar.get("submissionCalendar"))
-        active_years = user_calendar.get("activeYears") or []
-
-        # One aliased query covers every year. Ask again for any year it lacks, and
-        # if one stays missing, do not let the short calendar be cached.
-        years = [int(year) for year in active_years]
-        if years:
-            fields = "\n".join(f"y{year}: userCalendar(year: {year}) {{ submissionCalendar }}" for year in years)
-            data, _error = await LeetCodeAPI._make_request(
-                "query getUserYearHeatmaps($username: String!) {\n"
-                f"matchedUser(username: $username) {{\n{fields}\n}}\n}}",
-                username,
-            )
-            found = ((data or {}).get("data") or {}).get("matchedUser") or {}
-            calendars = {year: LeetCodeAPI._year_calendar(found.get(f"y{year}")) for year in years}
-            missing = [year for year, calendar in calendars.items() if calendar is None]
-            if missing:
-                calendars.update(await LeetCodeAPI._fetch_years_separately(username, missing))
-            if any(calendar is None for calendar in calendars.values()):
-                mark_partial()
-            for calendar in calendars.values():
-                _merge(calendar)
+        matched = json_data["data"]["matchedUser"]
+        user_calendar = matched["userCalendar"]
+        merged = LeetCodeAPI._year_calendar(user_calendar)
+        years = [int(year) for year in user_calendar["activeYears"]]
+        calendars = await LeetCodeAPI._fetch_years(username, years) if years else {}
+        if any(calendar is None for calendar in calendars.values()):
+            # Do not let a short calendar be cached.
+            mark_partial()
+        for calendar in calendars.values():
+            merged.update(calendar or {})
 
         return {
             "data": {
@@ -231,12 +213,65 @@ class LeetCodeAPI:
 
     @staticmethod
     def _year_calendar(user_calendar):
-        """The decoded calendar of one year, or None when it is missing or malformed."""
+        """One year as ``{timestamp: count}``, or None when it is missing or malformed."""
         try:
-            calendar = json.loads((user_calendar or {})["submissionCalendar"])
-        except (KeyError, TypeError, ValueError):
+            calendar = json.loads(user_calendar["submissionCalendar"])
+            return {str(timestamp): int(count) for timestamp, count in calendar.items()}
+        except (AttributeError, KeyError, TypeError, ValueError):
             return None
-        return calendar if isinstance(calendar, dict) else None
+
+    @staticmethod
+    def _matched_user(data):
+        user = (data.get("data") or {}).get("matchedUser")
+        return user if isinstance(user, dict) else {}
+
+    @staticmethod
+    def _has_base_calendar(data):
+        calendar = LeetCodeAPI._matched_user(data).get("userCalendar")
+        if LeetCodeAPI._year_calendar(calendar) is None:
+            return False
+        years = calendar.get("activeYears")
+        return isinstance(years, list) and all(isinstance(year, int) for year in years)
+
+    @staticmethod
+    async def _fetch_years(username, years):
+        """Every year in one aliased query, then only the years it lacks.
+
+        Returns ``{year: calendar}`` with None for a year that stays missing.
+        """
+        fields = "\n".join(f"y{year}: userCalendar(year: {year}) {{ submissionCalendar }}" for year in years)
+        query = (
+            "query getUserYearHeatmaps($username: String!) {\n"
+            f"matchedUser(username: $username) {{\n{fields}\n}}\n}}"
+        )
+        variables = {"username": username}
+
+        def decode(data):
+            user = LeetCodeAPI._matched_user(data)
+            return {year: LeetCodeAPI._year_calendar(user.get(f"y{year}")) for year in years}
+
+        async def produce():
+            # An error on one year still leaves the others usable, so look at the
+            # years themselves. Raising keeps a short answer out of the store.
+            data = await LeetCodeAPI._post(query, variables)
+            found = decode(data)
+            if any(calendar is None for calendar in found.values()):
+                raise IncompleteYears(found)
+            return data
+
+        try:
+            found = decode(await source(LeetCodeAPI._source_key(query, variables), produce))
+        except IncompleteYears as exc:
+            found = exc.found
+        except HTTPException as exc:
+            found = dict.fromkeys(years)
+            if exc.status_code in (503, 504):
+                # Refused or too slow. One call per year would only add load.
+                return found
+        missing = [year for year, calendar in found.items() if calendar is None]
+        if missing:
+            found.update(await LeetCodeAPI._fetch_years_separately(username, missing))
+        return found
 
     @staticmethod
     async def _fetch_years_separately(username, years):
@@ -249,16 +284,22 @@ class LeetCodeAPI:
             }
         }
         """
-        results = await asyncio.gather(*(
-            LeetCodeAPI._make_request_with_vars(query, {"username": username, "year": year})
-            for year in years
-        ))
-        return {
-            year: LeetCodeAPI._year_calendar(
-                (((data or {}).get("data") or {}).get("matchedUser") or {}).get("userCalendar")
-            )
-            for year, (data, _error) in zip(years, results)
-        }
+        semaphore = asyncio.Semaphore(YEAR_RETRY_CONCURRENCY)
+
+        def decode(data):
+            return LeetCodeAPI._year_calendar(LeetCodeAPI._matched_user(data).get("userCalendar"))
+
+        async def fetch(year):
+            async with semaphore:
+                if remaining() < 1.0:
+                    return None
+                data, error = await LeetCodeAPI._make_request_with_vars(
+                    query, {"username": username, "year": year},
+                    validate=lambda reply: decode(reply) is not None,
+                )
+            return None if error else decode(data)
+
+        return dict(zip(years, await asyncio.gather(*(fetch(year) for year in years))))
 
     @staticmethod
     async def fetch_skill_stats(username):
@@ -278,50 +319,64 @@ class LeetCodeAPI:
         return await LeetCodeAPI._make_request(query, username)
     
     @staticmethod
-    async def _make_request(query, username):
-        return await LeetCodeAPI._make_request_with_vars(query, {"username": username})
+    async def _make_request(query, username, validate=None):
+        return await LeetCodeAPI._make_request_with_vars(query, {"username": username}, validate)
 
     @staticmethod
-    async def _make_request_with_vars(query, variables):
+    def _source_key(query, variables):
+        return "lc:" + query + json.dumps(variables, sort_keys=True)
+
+    @staticmethod
+    async def _post(query, variables):
+        """The decoded reply, which may still carry GraphQL errors."""
+        try:
+            async with http_client() as client:
+                response = await client.post(
+                    Config.LEETCODE_API_URL,
+                    json={"query": query, "variables": variables},
+                    headers=Config.get_headers(variables.get("username", "")),
+                    timeout=min(4, remaining()),
+                )
+            if response.status_code != 200:
+                refused = response.status_code in (401, 403, 429)
+                raise HTTPException(503 if refused else 502, "LeetCode upstream unavailable")
+            data = response.json()
+        except httpx.TimeoutException as exc:
+            raise HTTPException(504, "LeetCode upstream timed out") from exc
+        except (httpx.HTTPError, ValueError) as exc:
+            raise HTTPException(502, "Invalid LeetCode upstream response") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(502, "Invalid LeetCode upstream response")
+        return data
+
+    @staticmethod
+    async def _make_request_with_vars(query, variables, validate=None):
         """Return ``(json, None)`` or ``(None, message)``, the contract every caller uses.
 
         Failures raise inside the producer so ``source`` can fall back to stale
         data; anything still failing becomes the error string callers expect.
+        ``validate`` rejects a reply before it can be stored.
         """
         async def fetch():
-            try:
-                async with http_client() as client:
-                    response = await client.post(
-                        Config.LEETCODE_API_URL,
-                        json={"query": query, "variables": variables},
-                        headers=Config.get_headers(variables.get("username", "")),
-                        timeout=min(4, remaining()),
-                    )
-                if response.status_code != 200:
-                    raise HTTPException(503 if response.status_code == 429 else 502, "LeetCode upstream unavailable")
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise HTTPException(502, "Invalid LeetCode upstream response")
-                errors = data.get("errors")
-                matched_missing = "matchedUser" in (data.get("data") or {}) and data["data"]["matchedUser"] is None
-                if errors:
-                    messages = " ".join(str((e or {}).get("message", "")) for e in errors if isinstance(e, dict)).lower()
-                    if "does not exist" in messages:
-                        raise HTTPException(404, "user does not exist")
-                    # LeetCode also nulls matchedUser here, but the user is real.
-                    if "no permission to check the calendar" in messages:
-                        raise HTTPException(403, PRIVATE_CALENDAR)
-                    raise HTTPException(502, "LeetCode GraphQL request failed")
-                if matched_missing:
+            data = await LeetCodeAPI._post(query, variables)
+            errors = data.get("errors")
+            matched_missing = "matchedUser" in (data.get("data") or {}) and data["data"]["matchedUser"] is None
+            if errors:
+                messages = " ".join(str((e or {}).get("message", "")) for e in errors if isinstance(e, dict)).lower()
+                if "does not exist" in messages:
                     raise HTTPException(404, "user does not exist")
-                return data
-            except httpx.TimeoutException as exc:
-                raise HTTPException(504, "LeetCode upstream timed out") from exc
-            except (httpx.HTTPError, ValueError) as exc:
-                raise HTTPException(502, "Invalid LeetCode upstream response") from exc
+                # LeetCode also nulls matchedUser here, but the user is real.
+                if "no permission to check the calendar" in messages:
+                    raise HTTPException(403, PRIVATE_CALENDAR)
+                raise HTTPException(502, "LeetCode GraphQL request failed")
+            if matched_missing:
+                raise HTTPException(404, "user does not exist")
+            if validate and not validate(data):
+                raise HTTPException(502, "Invalid LeetCode upstream response")
+            return data
 
         try:
-            data = await source("lc:" + query + json.dumps(variables, sort_keys=True), fetch)
+            data = await source(LeetCodeAPI._source_key(query, variables), fetch)
         except HTTPException as exc:
             return None, str(exc.detail)
         return data, None

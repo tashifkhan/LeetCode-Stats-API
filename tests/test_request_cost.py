@@ -110,7 +110,11 @@ def test_a_served_file_skips_the_store(store):
 
 
 @pytest.mark.parametrize("handle", ["al.ice", "alex.png", "alex.json", "alex.js"])
-def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
+def test_dotted_handles_are_looked_up_cached_and_limited(store, monkeypatch, handle):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
     served = []
     with TestClient(_app(served)) as client:
         summary = client.get(f"/{handle}")
@@ -120,7 +124,13 @@ def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
         assert summary.headers["x-cache"] == "MISS"
         assert client.get(f"/{handle}").headers["x-cache"] == "HIT"
         assert client.get(f"/{handle}/profile").headers["x-cache"] == "MISS"
-    assert served == [handle, handle]
+        assert served == [handle, handle]
+
+        async def refused(*args):
+            return [0, 30, 1]
+
+        store.eval = refused
+        assert client.get(f"/{handle}/other").status_code == 429
 
 
 def test_store_calls_per_hit_and_miss(store, monkeypatch):
@@ -184,61 +194,130 @@ def test_stalled_deferred_write_is_bounded(monkeypatch):
     asyncio.run(run())
 
 
-YEARS = {2023: '{"1": 2}', 2024: '{"3": 4}'}
+def _real_app_store(monkeypatch):
+    """One Redis that runs the scripts, shared by consecutive requests to the real app."""
+    from core import source
+
+    server = fakeredis.FakeServer()
+    monkeypatch.setattr(cache, "get_redis", lambda: fakeredis.FakeAsyncRedis(server=server, decode_responses=True))
+    monkeypatch.setattr(cache, "_oracle_url", lambda: None)
+    monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
+    monkeypatch.setattr(source, "redis_enabled", lambda: True)
+    return fakeredis.FakeRedis(server=server, decode_responses=True)
 
 
-@pytest.mark.parametrize("batch, retry_works, retried, complete", [
-    ("good", True, 0, True),
-    ("fails", True, 2, True),
-    ("null year", True, 1, True),
-    ("missing year", True, 1, True),
-    ("malformed year", True, 1, True),
-    ("null year", False, 1, False),
-    ("fails", False, 2, False),
+YEARS = {2023: '{"1672531200": 2}', 2024: '{"1704067200": 4}'}
+GOOD = {f"y{year}": {"submissionCalendar": value} for year, value in YEARS.items()}
+ERROR_2023 = [{"message": "timeout", "path": ["matchedUser", "y2023"]}]
+
+
+def _leetcode(monkeypatch, *, base=None, batch=None, single=None):
+    """Answer LeetCode's three heatmap queries at the transport, and count them."""
+    import json
+
+    import httpx
+
+    calls = {"base": 0, "batch": 0, "single": []}
+
+    def handler(request):
+        body = json.loads(request.content)
+        if "getUserYearHeatmaps" in body["query"]:
+            calls["batch"] += 1
+            return batch or httpx.Response(200, json={"data": {"matchedUser": GOOD}})
+        if "getUserYearHeatmap" in body["query"]:
+            year = body["variables"]["year"]
+            calls["single"].append(year)
+            return single or httpx.Response(200, json={"data": {"matchedUser": {
+                "userCalendar": {"submissionCalendar": YEARS[year]}}}})
+        calls["base"] += 1
+        calendar = {"submissionCalendar": "{}", "activeYears": [2023, 2024]} if base is None else base
+        return httpx.Response(200, json={"data": {"matchedUser": {"username": "alice", "userCalendar": calendar}}})
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(runtime.httpx, "AsyncClient", lambda **kwargs: real(transport=httpx.MockTransport(handler)))
+    return calls
+
+
+def _reply(status=200, user=None, errors=None):
+    import httpx
+
+    return httpx.Response(status, json={"data": {"matchedUser": user}, **({"errors": errors} if errors else {})})
+
+
+def _heatmap_twice():
+    from app import app
+
+    with TestClient(app) as client:
+        return client.get("/alice/heatmap"), client.get("/alice/heatmap")
+
+
+@pytest.mark.parametrize("batch, singles", [
+    (None, []),
+    (_reply(500), [2023, 2024]),
+    (_reply(user={**GOOD, "y2023": None}), [2023]),
+    (_reply(user={"y2024": GOOD["y2024"]}), [2023]),
+    (_reply(user={**GOOD, "y2023": {"submissionCalendar": "not json"}}), [2023]),
+    # An error on one year must not throw away the other.
+    (_reply(user={**GOOD, "y2023": None}, errors=ERROR_2023), [2023]),
 ])
-def test_heatmap_years_are_complete_or_marked_partial(monkeypatch, batch, retry_works, retried, complete):
-    from services.client import LeetCodeAPI
+def test_heatmap_asks_again_only_for_missing_years(monkeypatch, batch, singles):
+    _real_app_store(monkeypatch)
+    calls = _leetcode(monkeypatch, batch=batch)
+    first, second = _heatmap_twice()
+    assert first.status_code == 200
+    assert first.json()["data"]["totalSubmissions"] == 6
+    assert sorted(calls["single"]) == singles
+    assert second.headers["x-cache"] == "HIT"
 
-    calls = []
 
-    async def request(query, variables):
-        calls.append(query)
-        if "y2023:" in query:
-            if batch == "fails":
-                return None, "LeetCode upstream unavailable"
-            years = {f"y{year}": {"submissionCalendar": value} for year, value in YEARS.items()}
-            if batch == "null year":
-                years["y2023"] = None
-            elif batch == "missing year":
-                del years["y2023"]
-            elif batch == "malformed year":
-                years["y2023"] = {"submissionCalendar": "not json"}
-            return {"data": {"matchedUser": years}}, None
-        if "$year" in query:
-            if not retry_works:
-                return None, "LeetCode upstream unavailable"
-            return {"data": {"matchedUser": {"userCalendar": {"submissionCalendar": YEARS[variables["year"]]}}}}, None
-        return {"data": {"matchedUser": {"username": "alice", "userCalendar": {
-            "submissionCalendar": "{}", "activeYears": [2023, 2024]}}}}, None
+def test_heatmap_with_a_missing_year_is_never_stored(monkeypatch):
+    redis = _real_app_store(monkeypatch)
+    calls = _leetcode(
+        monkeypatch,
+        batch=_reply(user={**GOOD, "y2023": None}),
+        single=_reply(user={"userCalendar": None}),
+    )
+    first, second = _heatmap_twice()
+    for response in (first, second):
+        assert response.headers["x-cache"] == "MISS"
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["meta"]["source"]["status"] == "partial"
+    # The second request asked LeetCode again instead of reading a stored fault.
+    assert calls["batch"] == 2 and calls["single"] == [2023, 2023]
+    stored = [key for key in redis.keys("source:v1:*") if not key.endswith(":lease")]
+    assert len(stored) == 1  # the base calendar
 
-    monkeypatch.setattr(LeetCodeAPI, "_make_request_with_vars", staticmethod(request))
 
-    async def run():
-        current = _request_state()
-        token = runtime.state.set(current)
-        try:
-            return await LeetCodeAPI.fetch_user_heatmap("alice"), current.meta
-        finally:
-            runtime.state.reset(token)
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_a_refused_batch_is_not_retried_year_by_year(monkeypatch, status):
+    _real_app_store(monkeypatch)
+    calls = _leetcode(monkeypatch, batch=_reply(status))
+    first, _second = _heatmap_twice()
+    assert first.headers["cache-control"] == "no-store"
+    assert calls["single"] == []
 
-    (data, error), meta = asyncio.run(run())
-    calendar = data["data"]["matchedUser"]["submissionCalendar"]
-    assert error is None and len(calls) == 2 + retried
-    if complete:
-        assert calendar == {"1": 2, "3": 4} and meta == {}
-    else:
-        # The middleware never stores an answer that carries this note.
-        assert calendar != {"1": 2, "3": 4} and meta == {"source": {"status": "partial"}}
+
+@pytest.mark.parametrize("base", [
+    False,
+    {"submissionCalendar": None, "activeYears": [2023]},
+    {"submissionCalendar": "{}", "activeYears": None},
+])
+def test_a_missing_base_calendar_is_an_error(monkeypatch, base):
+    _real_app_store(monkeypatch)
+    calls = _leetcode(monkeypatch, base=base)
+    first, second = _heatmap_twice()
+    for response in (first, second):
+        assert response.status_code == 502
+        assert response.headers["cache-control"] == "no-store"
+    assert calls["base"] == 2
+
+
+def test_an_empty_calendar_is_a_valid_answer(monkeypatch):
+    _real_app_store(monkeypatch)
+    _leetcode(monkeypatch, base={"submissionCalendar": "{}", "activeYears": []})
+    first, second = _heatmap_twice()
+    assert first.status_code == 200 and first.json()["data"]["totalSubmissions"] == 0
+    assert second.headers["x-cache"] == "HIT"
 
 
 @pytest.mark.parametrize("path", ["/ghost", "/ghost/stats"])
@@ -246,7 +325,7 @@ def test_unknown_user_keeps_the_error_shape(store, monkeypatch, path):
     from app import app
     from services.client import LeetCodeAPI
 
-    async def missing(query, variables):
+    async def missing(query, variables, validate=None):
         return None, "user does not exist"
 
     monkeypatch.setattr(LeetCodeAPI, "_make_request_with_vars", staticmethod(missing))
