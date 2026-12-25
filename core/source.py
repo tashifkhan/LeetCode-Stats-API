@@ -51,8 +51,10 @@ async def source(key, producer, ttl=300, stale_ttl=3600):
             await _store(key, {'at': time.time(), 'data': data}, stale_ttl, owner if locked else None)
             locked = None
             return data
-        except (HTTPException, TimeoutError):
-            if cached:
+        except (HTTPException, TimeoutError) as exc:
+            # A missing user or a calendar made private is an answer. Old data must not hide it.
+            definite = isinstance(exc, HTTPException) and exc.status_code in (403, 404)
+            if cached and not definite:
                 current = state.get()
                 if current: current.meta['source'] = {'status': 'stale', 'updatedAt': cached.get('at')}
                 return cached.get('data')
