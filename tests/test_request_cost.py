@@ -211,6 +211,7 @@ GOOD = {f"y{year}": {"submissionCalendar": value} for year, value in YEARS.items
 ERROR_2023 = [{"message": "timeout", "path": ["matchedUser", "y2023"]}]
 
 
+REAL_CLIENT = runtime.httpx.AsyncClient  # kept, so a test can swap the replies twice
 VALID = object()  # None is a reply worth testing, so it cannot mean "default"
 
 
@@ -236,8 +237,9 @@ def _leetcode(monkeypatch, *, base=VALID, batch=None, single=None):
         calendar = {"submissionCalendar": "{}", "activeYears": [2023, 2024]} if base is VALID else base
         return httpx.Response(200, json={"data": {"matchedUser": {"username": "alice", "userCalendar": calendar}}})
 
-    real = httpx.AsyncClient
-    monkeypatch.setattr(runtime.httpx, "AsyncClient", lambda **kwargs: real(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(
+        runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handler))
+    )
     return calls
 
 
@@ -342,6 +344,55 @@ def test_a_definite_answer_for_the_years_ends_the_request(monkeypatch, errors, s
     assert redis.keys("cache:*") == []
     if batch_knows:
         assert calls["single"] == []
+
+
+def _source_entries(redis):
+    return [key for key in redis.keys("source:v1:*") if not key.endswith(":lease")]
+
+
+@pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
+def test_a_definite_answer_forgets_the_base_calendar(monkeypatch, errors, status):
+    redis = _real_app_store(monkeypatch)
+    _leetcode(monkeypatch)
+    from app import app
+
+    with TestClient(app) as client:
+        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
+        assert len(_source_entries(redis)) == 2  # base and batch
+    # Neither the stored base nor one fetched by the same request may stay.
+    for _ in range(2):
+        for key in redis.keys("source:v1:*"):
+            if key.endswith(":lease"):
+                redis.delete(key)
+        batch = next((key for key in _source_entries(redis) if "y2023" in redis.get(key)), None)
+        if batch:
+            redis.delete(batch)
+        _leetcode(monkeypatch, batch=_reply(errors=errors))
+        with TestClient(app) as client:
+            assert client.get("/alice/heatmap").status_code == status
+        assert _source_entries(redis) == []
+
+
+def test_single_years_are_not_reused_after_the_calendar_goes_private(monkeypatch):
+    from app import app
+
+    redis = _real_app_store(monkeypatch)
+
+    def leases_expire():
+        for key in redis.keys("*:lease"):
+            redis.delete(key)
+
+    with TestClient(app) as client:
+        _leetcode(monkeypatch, batch=_reply(500))
+        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
+        leases_expire()
+        _leetcode(monkeypatch, batch=_reply(errors=PRIVATE))
+        assert client.get("/alice/heatmap").status_code == 403
+        leases_expire()
+        calls = _leetcode(monkeypatch, batch=_reply(500), single=_reply(errors=PRIVATE))
+        response = client.get("/alice/heatmap")
+    assert response.status_code == 403
+    assert calls["base"] == 1 and calls["single"] != []
 
 
 async def _age(redis, seconds=1000):
