@@ -347,7 +347,9 @@ def test_a_definite_answer_for_the_years_ends_the_request(monkeypatch, errors, s
 
 
 def _source_entries(redis):
-    return [key for key in redis.keys("source:v1:*") if not key.endswith(":lease")]
+    """Entries that still hold data. A withdrawn one is kept empty."""
+    keys = [key for key in redis.keys("source:v1:*") if not key.endswith(":lease")]
+    return [key for key in keys if not redis.get(key).endswith('"data":null}')]
 
 
 @pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
@@ -435,7 +437,7 @@ def test_old_data_never_hides_a_definite_answer(monkeypatch, status):
             await _fail(source, status)
         assert error.value.status_code == status
         # A later outage must not bring it back.
-        assert await redis.get(key) is None
+        assert (await cache.get_json(key))["data"] is None
         with pytest.raises(HTTPException) as error:
             await _fail(source, 502)
         assert error.value.status_code == 502
@@ -443,31 +445,53 @@ def test_old_data_never_hides_a_definite_answer(monkeypatch, status):
     asyncio.run(run())
 
 
-def test_a_definite_answer_keeps_a_newer_entry(monkeypatch):
+def test_a_slower_request_cannot_restore_withdrawn_data(monkeypatch):
     from core import source
 
     async def run():
         redis = _real_store(monkeypatch)
         monkeypatch.setattr(source, "redis_enabled", lambda: True)
-        current = _request_state()
-        await _fetch(source, "old", current)
-        await _flush(current)
-        key = await _age(redis)
-        entry = await cache.get_json(key)
+        slow = _request_state()
+        assert await _fetch(source, "private", slow) == "private"
+        with pytest.raises(HTTPException):
+            await _fail(source, 403)
+        await _flush(slow)
+        for lease in await redis.keys("*:lease"):
+            await redis.delete(lease)
+        with pytest.raises(HTTPException) as error:
+            await _fail(source, 502)
+        assert error.value.status_code == 502
+        # Public again: a later fetch is stored and served as usual.
+        later = _request_state()
+        assert await _fetch(source, "public", later) == "public"
+        await _flush(later)
+        assert await _fetch(source, "unused", _request_state()) == "public"
 
-        async def fails_while_another_request_stores():
-            await cache.set_json_if_newer(key, {"at": entry["at"] + 500, "data": "new"}, 3600)
-            raise HTTPException(403, "no")
+    asyncio.run(run())
+
+
+def test_an_answer_already_on_its_way_loses_to_a_refusal(monkeypatch):
+    from core import source
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        monkeypatch.setattr(source, "redis_enabled", lambda: True)
+
+        async def slow():
+            with pytest.raises(HTTPException):
+                await _fail(source, 403)
+            await asyncio.sleep(0.01)
+            return "private"
 
         current = _request_state()
         token = runtime.state.set(current)
         try:
-            with pytest.raises(HTTPException):
-                await source.source("k", fails_while_another_request_stores)
-            await runtime.run_deferred(current)
+            assert await source.source("k", slow) == "private"
         finally:
+            await runtime.run_deferred(current)
             runtime.state.reset(token)
-        assert (await cache.get_json(key))["data"] == "new"
+        key = next(key for key in await redis.keys("source:v1:*") if not key.endswith(":lease"))
+        assert (await cache.get_json(key))["data"] is None
 
     asyncio.run(run())
 

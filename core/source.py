@@ -9,13 +9,6 @@ from core.cache import command, get_json, set_json_if_newer, redis_enabled
 from core.runtime import defer, once, remaining, state
 
 RELEASE = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
-# Deletes the entry a request read, unless a newer one has replaced it.
-DROP_OLD = """
-local head = redis.call('GETRANGE', KEYS[1], 0, 40)
-local at = tonumber(string.match(head, '^{"at":([%d%.]+)'))
-if at and at > tonumber(ARGV[1]) then return 0 end
-return redis.call('DEL', KEYS[1])
-"""
 # Kept back from a deferred write so a failed one can still release its lease.
 RELEASE_RESERVE = 0.2
 
@@ -23,11 +16,6 @@ async def _store(key, entry, ttl, owner):
     """Write once the response is out. The entry outlives the 10s lease, so the
     lease only has to be released when the write fails."""
     async def write():
-        current = state.get()
-        if current and key in current.forgotten:
-            if owner:
-                await command("eval", RELEASE, 1, key + ":lease", owner)
-            return
         try:
             stored = await asyncio.wait_for(
                 set_json_if_newer(key, entry, ttl), max(0.05, remaining() - RELEASE_RESERVE)
@@ -44,19 +32,24 @@ def _store_key(key):
     return "source:v1:" + hashlib.sha256(key.encode()).hexdigest()
 
 
-async def forget(key):
-    """Delete an entry, and skip the write if this request was about to store it."""
-    key = _store_key(key)
-    current = state.get()
-    if current:
-        current.forgotten.add(key)
-    await command("delete", key)
+async def forget(key, ttl=3600):
+    """Replace an entry with an empty one dated now.
+
+    Deleting it would let a slower request, which fetched the data before it was
+    withdrawn, put it back. The store keeps the newer of two entries, so that
+    write now loses. Best effort: when the store is down the old entry stays
+    until it expires.
+    """
+    key, entry = _store_key(key), {"at": time.time(), "data": None}
+    await defer(lambda: set_json_if_newer(key, entry, ttl))
 
 
 async def source(key, producer, ttl=300, stale_ttl=3600):
-    key = _store_key(key)
+    name, key = key, _store_key(key)
     async def load():
         cached = await get_json(key)
+        if cached and cached.get('data') is None:
+            cached = None  # withdrawn, see forget()
         if cached and time.time() - cached.get('at', 0) < ttl:
             return cached.get('data')
         owner = uuid.uuid4().hex
@@ -70,18 +63,22 @@ async def source(key, producer, ttl=300, stale_ttl=3600):
             for _ in range(3):
                 await asyncio.sleep(.05)
                 shared = await get_json(key)
-                if shared: return shared.get('data')
+                if shared and shared.get('data') is not None: return shared['data']
+        # Dated from the start, so a slow answer never looks newer than a refusal
+        # that arrived while it was on its way.
+        started = time.time()
         try:
             data = await producer()
-            await _store(key, {'at': time.time(), 'data': data}, stale_ttl, owner if locked else None)
+            await _store(key, {'at': started, 'data': data}, stale_ttl, owner if locked else None)
             locked = None
             return data
         except (HTTPException, TimeoutError) as exc:
             # A missing user or a calendar made private is an answer. Old data must not hide it.
             definite = isinstance(exc, HTTPException) and exc.status_code in (403, 404)
-            if definite and cached:
-                # Nor may a later outage bring it back.
-                await defer(lambda: command("eval", DROP_OLD, 1, key, repr(float(cached.get("at", 0)))))
+            if definite and (cached or exc.status_code == 403):
+                # Nor may a later outage, or a slower request, bring it back. Unknown
+                # users are common, so a 404 writes only when there is something to hide.
+                await forget(name, stale_ttl)
             if cached and not definite:
                 current = state.get()
                 if current: current.meta['source'] = {'status': 'stale', 'updatedAt': cached.get('at')}
