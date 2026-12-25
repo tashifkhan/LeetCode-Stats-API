@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from app import app  # noqa: E402
 from core import cache, source as source_mod  # noqa: E402
 from core import runtime  # noqa: E402
-from core.runtime import RequestState, state  # noqa: E402
+from core.runtime import RequestState, run_deferred, state  # noqa: E402
 from services import canonical_mapper  # noqa: E402
 from services.client import LeetCodeAPI  # noqa: E402
 
@@ -38,6 +38,9 @@ class FakeStore:
         return True
 
     async def eval(self, script, numkeys, *args):
+        if script == cache.SET_IF_NEWER:
+            self.data[args[0]] = args[1]
+            return 1
         self.data.pop(args[0], None)
         return 1
 
@@ -79,7 +82,7 @@ class RequestDeadlineTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(60)
 
         with patch("core.middleware.redis_enabled", return_value=True), patch(
-            "core.middleware.get_json", side_effect=stalled
+            "core.middleware.get_json_many", side_effect=stalled
         ):
             response = await self.request("/alice/profile")
         self.assertEqual(response.status_code, 504)
@@ -111,7 +114,9 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
         async with graphql_client(handler) as client:
             token = state.set(RequestState(time.monotonic() + 5, client))
             try:
-                return await coro_factory(), state.get()
+                result = await coro_factory()
+                await run_deferred(state.get())  # the middleware does this after the response
+                return result, state.get()
             finally:
                 state.reset(token)
 
@@ -129,9 +134,12 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
 
         first, _ = await self.run_in_request(lambda: LeetCodeAPI.fetch_contest_ranking("alice"), ok)
         self.assertEqual(first, (body, None))
-        # Age the entry past its fresh TTL so the next call refreshes.
+        # Age the entry past its fresh TTL, and the lease past its 10s, so the next call refreshes.
         for key, value in list(self.store.data.items()):
-            self.store.data[key] = value.replace('"at":', '"at":0,"old":')
+            if key.endswith(":lease"):
+                del self.store.data[key]
+            else:
+                self.store.data[key] = value.replace('"at":', '"at":0,"old":')
         second, current = await self.run_in_request(lambda: LeetCodeAPI.fetch_contest_ranking("alice"), broken)
         self.assertEqual(second, (body, None))
         self.assertEqual(current.meta["source"]["status"], "stale")

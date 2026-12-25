@@ -14,9 +14,6 @@ certifi==2026.5.20
     # via
     #   httpcore
     #   httpx
-    #   requests
-charset-normalizer==3.4.7
-    # via requests
 click==8.4.1
     # via uvicorn
 colorama==0.4.6 ; sys_platform == 'win32'
@@ -37,14 +34,11 @@ idna==3.17
     # via
     #   anyio
     #   httpx
-    #   requests
 pydantic==2.13.4
     # via fastapi
 pydantic-core==2.46.4
     # via pydantic
 redis==8.0.1
-    # via leetcode-api
-requests==2.34.2
     # via leetcode-api
 starlette==1.2.0
     # via fastapi
@@ -62,7 +56,5 @@ typing-inspection==0.4.2
     # via
     #   fastapi
     #   pydantic
-urllib3==2.7.0
-    # via requests
 uvicorn==0.48.0
     # via leetcode-api

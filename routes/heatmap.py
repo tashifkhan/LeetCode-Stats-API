@@ -6,7 +6,7 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 
 from models.heatmap import HeatmapResponse
-from models.canonical import make_envelope
+from models.canonical import envelope_response, make_envelope
 from services import canonical_mapper
 from services.client import PRIVATE_CALENDAR
 from services.heatmap import get_user_heatmap as fetch_user_heatmap
@@ -94,4 +94,4 @@ async def get_user_heatmap(
 
     data = window_heatmap(canonical_mapper.heatmap_from(heatmap_response), view, year)
     legacy = _window_heatmap(asdict(heatmap_response), view, year)
-    return make_envelope(username, data, legacy=legacy)
+    return envelope_response(make_envelope(username, data, legacy=legacy))
