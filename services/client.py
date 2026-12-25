@@ -10,6 +10,9 @@ from core.source import source
 from config import Config
 
 PRIVATE_CALENDAR = "submission calendar is private"
+UNKNOWN_USER = "user does not exist"
+# Answers that settle the request. Asking again cannot change them.
+DEFINITE = {403: PRIVATE_CALENDAR, 404: UNKNOWN_USER}
 YEAR_RETRY_CONCURRENCY = 4
 MAX_TIMESTAMP = 4102444800  # the year 2100
 REFUSED = ("rate_limited", "rate limit", "throttled", "too many requests")
@@ -197,7 +200,11 @@ class LeetCodeAPI:
         user_calendar = matched["userCalendar"]
         merged = LeetCodeAPI._year_calendar(user_calendar)
         years = [int(year) for year in user_calendar["activeYears"]]
-        calendars = await LeetCodeAPI._fetch_years(username, years) if years else {}
+        try:
+            calendars = await LeetCodeAPI._fetch_years(username, years) if years else {}
+        except HTTPException as exc:
+            # The calendar went private, or the user went away, since the base was stored.
+            return None, str(exc.detail)
         if any(calendar is None for calendar in calendars.values()):
             # Do not let a short calendar be cached.
             mark_partial()
@@ -243,7 +250,8 @@ class LeetCodeAPI:
     async def _fetch_years(username, years):
         """Every year in one aliased query, then only the years it lacks.
 
-        Returns ``{year: calendar}`` with None for a year that stays missing.
+        Returns ``{year: calendar}`` with None for a year that stays missing. A
+        private calendar or a missing user raises.
         """
         fields = "\n".join(f"y{year}: userCalendar(year: {year}) {{ submissionCalendar }}" for year in years)
         query = (
@@ -276,6 +284,8 @@ class LeetCodeAPI:
         except IncompleteYears as exc:
             found = exc.found
         except HTTPException as exc:
+            if exc.status_code in DEFINITE:
+                raise
             found = dict.fromkeys(years)
             if exc.status_code in (503, 504):
                 # Refused or too slow. One call per year would only add load.
@@ -297,21 +307,28 @@ class LeetCodeAPI:
         }
         """
         semaphore = asyncio.Semaphore(YEAR_RETRY_CONCURRENCY)
+        settled = []
 
         def decode(data):
             return LeetCodeAPI._year_calendar(LeetCodeAPI._matched_user(data).get("userCalendar"))
 
         async def fetch(year):
             async with semaphore:
-                if remaining() < 1.0:
+                if settled or remaining() < 1.0:
                     return None
                 data, error = await LeetCodeAPI._make_request_with_vars(
                     query, {"username": username, "year": year},
                     validate=lambda reply: decode(reply) is not None,
                 )
+            if error in DEFINITE.values():
+                settled.append(error)
             return None if error else decode(data)
 
-        return dict(zip(years, await asyncio.gather(*(fetch(year) for year in years))))
+        calendars = await asyncio.gather(*(fetch(year) for year in years))
+        for status, message in DEFINITE.items():
+            if message in settled:
+                raise HTTPException(status, message)
+        return dict(zip(years, calendars))
 
     @staticmethod
     async def fetch_skill_stats(username):
@@ -370,7 +387,7 @@ class LeetCodeAPI:
             f"{error.get('message')} {error.get('type')} {error.get('extensions')}" for error in errors
         ).lower()
         if "does not exist" in text:
-            raise HTTPException(404, "user does not exist")
+            raise HTTPException(404, UNKNOWN_USER)
         # LeetCode also nulls matchedUser here, but the user is real.
         if "no permission to check the calendar" in text:
             raise HTTPException(403, PRIVATE_CALENDAR)
@@ -400,7 +417,7 @@ class LeetCodeAPI:
             if data.get("errors"):
                 raise HTTPException(502, "LeetCode GraphQL request failed")
             if "matchedUser" in (data.get("data") or {}) and data["data"]["matchedUser"] is None:
-                raise HTTPException(404, "user does not exist")
+                raise HTTPException(404, UNKNOWN_USER)
             if validate and not validate(data):
                 raise HTTPException(502, "Invalid LeetCode upstream response")
             return data
