@@ -213,34 +213,9 @@ ERROR_2023 = [{"message": "timeout", "path": ["matchedUser", "y2023"]}]
 
 REAL_CLIENT = runtime.httpx.AsyncClient  # kept, so a test can swap the replies twice
 VALID = object()  # None is a reply worth testing, so it cannot mean "default"
-
-
-def _leetcode(monkeypatch, *, base=VALID, batch=None, single=None):
-    """Answer LeetCode's three heatmap queries at the transport, and count them."""
-    import json
-
-    import httpx
-
-    calls = {"base": 0, "batch": 0, "single": []}
-
-    def handler(request):
-        body = json.loads(request.content)
-        if "getUserYearHeatmaps" in body["query"]:
-            calls["batch"] += 1
-            return batch or httpx.Response(200, json={"data": {"matchedUser": GOOD}})
-        if "getUserYearHeatmap" in body["query"]:
-            year = body["variables"]["year"]
-            calls["single"].append(year)
-            return single or httpx.Response(200, json={"data": {"matchedUser": {
-                "userCalendar": {"submissionCalendar": YEARS[year]}}}})
-        calls["base"] += 1
-        calendar = {"submissionCalendar": "{}", "activeYears": [2023, 2024]} if base is VALID else base
-        return httpx.Response(200, json={"data": {"matchedUser": {"username": "alice", "userCalendar": calendar}}})
-
-    monkeypatch.setattr(
-        runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handler))
-    )
-    return calls
+YEARS = {2023: '{"1672531200": 2}', 2024: '{"1704067200": 4}'}
+PRIVATE = [{"message": "no permission to check the calendar."}]
+MISSING = [{"message": "That user does not exist."}]
 
 
 def _reply(status=200, user=None, errors=None):
@@ -249,66 +224,120 @@ def _reply(status=200, user=None, errors=None):
     return httpx.Response(status, json={"data": {"matchedUser": user}, **({"errors": errors} if errors else {})})
 
 
-def _heatmap_twice():
+def _year(value):
+    return _reply(user={"userCalendar": {"submissionCalendar": value}})
+
+
+def _leetcode(monkeypatch, *, base=VALID, years=None):
+    """Answer LeetCode at the transport and record what it was asked.
+
+    ``years`` overrides replies by year: a response, or seconds to stall.
+    """
+    import json
+
+    import httpx
+
+    calls = {"base": 0, "years": []}
+
+    async def handler(request):
+        body = json.loads(request.content)
+        if "getUserYearHeatmap" in body["query"]:
+            year = body["variables"]["year"]
+            calls["years"].append(year)
+            answer = (years or {}).get(year, VALID)
+            if isinstance(answer, (int, float)):
+                await asyncio.sleep(answer)
+                raise httpx.ReadTimeout("slow", request=request)
+            return _year(YEARS[year]) if answer is VALID else answer
+        calls["base"] += 1
+        if isinstance(base, httpx.Response):
+            return base
+        calendar = {"submissionCalendar": "{}", "activeYears": [2023, 2024]} if base is VALID else base
+        return _reply(user={"username": "alice", "userCalendar": calendar})
+
+    monkeypatch.setattr(
+        runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handler))
+    )
+    return calls
+
+
+def _heatmap(path="/alice/heatmap"):
     from app import app
 
     with TestClient(app) as client:
-        return client.get("/alice/heatmap"), client.get("/alice/heatmap")
+        return client.get(path)
 
 
-@pytest.mark.parametrize("batch, singles", [
-    (None, []),
-    (_reply(500), [2023, 2024]),
-    (_reply(user={**GOOD, "y2023": None}), [2023]),
-    (_reply(user={"y2024": GOOD["y2024"]}), [2023]),
-    (_reply(user={**GOOD, "y2023": {"submissionCalendar": "not json"}}), [2023]),
-    (_reply(user={**GOOD, "y2023": {"submissionCalendar": '{"abc": 2}'}}), [2023]),
-    (_reply(user={**GOOD, "y2023": {"submissionCalendar": '{"1672531200": -2}'}}), [2023]),
-    # An error counts even beside a calendar that looks valid.
-    (_reply(user={**GOOD, "y2023": {"submissionCalendar": "{}"}}, errors=ERROR_2023), [2023]),
-    (_reply(user=GOOD, errors=[{"message": "timeout"}]), [2023, 2024]),
-    # An error on one year must not throw away the other.
-    (_reply(user={**GOOD, "y2023": None}, errors=ERROR_2023), [2023]),
-])
-def test_heatmap_asks_again_only_for_missing_years(monkeypatch, batch, singles):
+def _total(response):
+    return response.json()["data"]["totalSubmissions"]
+
+
+def _source_entries(redis):
+    """Entries that still hold data. A withdrawn one is kept empty."""
+    keys = [key for key in redis.keys("source:v1:*") if not key.endswith(":lease")]
+    return [key for key in keys if not redis.get(key).endswith('"data":null}')]
+
+
+def _age_all(redis, seconds=1000):
+    import json
+
+    for key in redis.keys("source:v1:*"):
+        if key.endswith(":lease"):
+            redis.delete(key)
+        else:
+            entry = json.loads(redis.get(key))
+            redis.set(key, json.dumps({**entry, "at": entry["at"] - seconds}, separators=(",", ":")))
+
+
+def test_heatmap_asks_once_per_year_and_is_cached(monkeypatch):
     _real_app_store(monkeypatch)
-    calls = _leetcode(monkeypatch, batch=batch)
-    first, second = _heatmap_twice()
-    assert first.status_code == 200
-    assert first.json()["data"]["totalSubmissions"] == 6
-    assert sorted(calls["single"]) == singles
-    assert second.headers["x-cache"] == "HIT"
+    calls = _leetcode(monkeypatch)
+    first, second = _heatmap(), _heatmap()
+    assert _total(first) == 6 and second.headers["x-cache"] == "HIT"
+    assert calls["base"] == 1 and sorted(calls["years"]) == [2023, 2024]
 
 
-def test_heatmap_with_a_missing_year_is_never_stored(monkeypatch):
+@pytest.mark.parametrize("fault", [
+    _reply(500),
+    _reply(429),
+    _reply(errors=[{"message": "Too many requests"}]),
+    _reply(user={"userCalendar": None}),
+    _year("not json"),
+    _year('{"abc": 2}'),
+    _year('{"1672531200": -2}'),
+    _reply(user={"userCalendar": {"submissionCalendar": "{}"}}, errors=[{"message": "timeout"}]),
+    0.05,
+])
+def test_a_failed_year_never_hides_the_others_or_gets_stored(monkeypatch, fault):
     redis = _real_app_store(monkeypatch)
-    calls = _leetcode(
-        monkeypatch,
-        batch=_reply(user={**GOOD, "y2023": None}),
-        single=_reply(user={"userCalendar": None}),
-    )
-    first, second = _heatmap_twice()
+    calls = _leetcode(monkeypatch, years={2023: fault})
+    first, second = _heatmap(), _heatmap()
     for response in (first, second):
+        assert response.status_code == 200 and _total(response) == 4
         assert response.headers["x-cache"] == "MISS"
         assert response.headers["cache-control"] == "no-store"
         assert response.json()["meta"]["source"]["status"] == "partial"
-    # The second request asked LeetCode again instead of reading a stored fault.
-    assert calls["batch"] == 1 and calls["single"] == [2023, 2023]
-    years = next(value for value in map(redis.get, _source_entries(redis)) if '"1704067200"' in value)
-    assert '"2024":' in years and '"2023":' not in years
+    # The good year is stored. The bad one is asked for again.
+    assert sorted(calls["years"]) == [2023, 2023, 2024]
+    assert len(_source_entries(redis)) == 2
 
 
-@pytest.mark.parametrize("batch", [
-    _reply(401), _reply(403), _reply(429),
-    _reply(errors=[{"message": "slow down", "extensions": {"code": "RATE_LIMITED"}}]),
-    _reply(errors=[{"message": "Too many requests"}]),
-])
-def test_a_refused_batch_is_not_retried_year_by_year(monkeypatch, batch):
-    _real_app_store(monkeypatch)
-    calls = _leetcode(monkeypatch, batch=batch)
-    first, _second = _heatmap_twice()
-    assert first.headers["cache-control"] == "no-store"
-    assert calls["single"] == []
+def test_a_failed_year_falls_back_to_its_own_old_copy(monkeypatch):
+    redis = _real_app_store(monkeypatch)
+    monkeypatch.setitem(YEARS, 2025, '{"1735689600": 8}')
+    _leetcode(monkeypatch)
+    assert _total(_heatmap("/alice/heatmap?view=year&year=2023")) == 2
+    _age_all(redis)
+    # 2023 fails, 2024 is newer than the stored copy, and 2025 is a new year.
+    _leetcode(
+        monkeypatch,
+        base={"submissionCalendar": "{}", "activeYears": [2023, 2024, 2025]},
+        years={2023: _reply(500), 2024: _year('{"1704067200": 9}')},
+    )
+    response = _heatmap()
+    assert _total(response) == 2 + 9 + 8
+    assert response.json()["meta"]["source"]["status"] == "stale"
+    assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.parametrize("base", [
@@ -320,246 +349,35 @@ def test_a_refused_batch_is_not_retried_year_by_year(monkeypatch, batch):
 def test_a_missing_base_calendar_is_an_error(monkeypatch, base):
     _real_app_store(monkeypatch)
     calls = _leetcode(monkeypatch, base=base)
-    first, second = _heatmap_twice()
-    for response in (first, second):
+    for _ in range(2):
+        response = _heatmap()
         assert response.status_code == 502
         assert response.headers["cache-control"] == "no-store"
     assert calls["base"] == 2
 
 
-PRIVATE = [{"message": "no permission to check the calendar."}]
-MISSING = [{"message": "That user does not exist."}]
-
-
 @pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
-@pytest.mark.parametrize("batch_knows", [True, False])
-def test_a_definite_answer_for_the_years_ends_the_request(monkeypatch, errors, status, batch_knows):
+@pytest.mark.parametrize("stored", [True, False])
+def test_a_definite_answer_for_a_year_ends_the_request(monkeypatch, errors, status, stored):
     """The base calendar can still be stored from when the calendar was public."""
     redis = _real_app_store(monkeypatch)
-    definite = _reply(errors=errors)
-    calls = _leetcode(monkeypatch, batch=definite if batch_knows else _reply(500), single=definite)
-    first, _second = _heatmap_twice()
-    assert first.status_code == status
-    assert first.headers["cache-control"] == "no-store"
-    assert redis.keys("cache:*") == []
-    if batch_knows:
-        assert calls["single"] == []
-
-
-def _source_entries(redis):
-    """Entries that still hold data. A withdrawn one is kept empty."""
-    keys = [key for key in redis.keys("source:v1:*") if not key.endswith(":lease")]
-    return [key for key in keys if not redis.get(key).endswith('"data":null}')]
-
-
-@pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
-def test_a_definite_answer_forgets_the_base_calendar(monkeypatch, errors, status):
-    redis = _real_app_store(monkeypatch)
-    _leetcode(monkeypatch)
-    from app import app
-
-    with TestClient(app) as client:
-        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
-        assert len(_source_entries(redis)) == 2  # base and batch
-    # Neither the stored base nor one fetched by the same request may stay.
-    for _ in range(2):
-        for key in redis.keys("source:v1:*"):
-            if key.endswith(":lease"):
-                redis.delete(key)
-        batch = next((key for key in _source_entries(redis) if '"1672531200"' in redis.get(key)), None)
-        if batch:
-            redis.delete(batch)
-        _leetcode(monkeypatch, batch=_reply(errors=errors))
-        with TestClient(app) as client:
-            assert client.get("/alice/heatmap").status_code == status
-        assert _source_entries(redis) == []
-
-
-def test_stored_years_are_not_reused_after_the_calendar_goes_private(monkeypatch):
-    from app import app
-
-    redis = _real_app_store(monkeypatch)
-
-    def leases_expire():
+    if stored:
+        _leetcode(monkeypatch, years={2023: _reply(500)})
+        _heatmap()
         for key in redis.keys("*:lease"):
             redis.delete(key)
-
-    with TestClient(app) as client:
-        _leetcode(monkeypatch, batch=_reply(500))
-        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
-        _age_all(redis)  # younger data is served without asking
-        _leetcode(monkeypatch, batch=_reply(errors=PRIVATE))
-        assert client.get("/alice/heatmap").status_code == 403
-        leases_expire()
-        calls = _leetcode(monkeypatch, batch=_reply(500), single=_reply(errors=PRIVATE))
-        response = client.get("/alice/heatmap")
-    assert response.status_code == 403
-    assert calls["base"] == 1 and calls["single"] != []
-
-
-FRESH = {f"y{year}": {"submissionCalendar": value} for year, value in
-         {2023: '{"1672531200": 1}', 2024: '{"1704067200": 9}'}.items()}
-
-
-@pytest.mark.parametrize("batch, single, total", [
-    # 2023 fails and 2024 is new: old 2 plus new 9.
-    (_reply(user={**FRESH, "y2023": None}), _reply(500), 11),
-    # Everything fails or is refused: both old years, 2 plus 4.
-    (_reply(500), _reply(500), 6),
-    (_reply(429), None, 6),
-])
-def test_old_data_fills_only_the_years_that_fail(monkeypatch, batch, single, total):
-    from app import app
-
-    redis = _real_app_store(monkeypatch)
-    with TestClient(app) as client:
-        _leetcode(monkeypatch)
-        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
-        _age_all(redis)
-        _leetcode(monkeypatch, batch=batch, single=single)
-        response = client.get("/alice/heatmap")
-    assert response.json()["data"]["totalSubmissions"] == total
-    assert response.json()["meta"]["source"]["status"] == "stale"
+    _leetcode(monkeypatch, years={2023: _reply(errors=errors)})
+    response = _heatmap()
+    assert response.status_code == status
     assert response.headers["cache-control"] == "no-store"
-
-
-def test_a_rate_limit_on_one_year_keeps_the_others(monkeypatch):
-    _real_app_store(monkeypatch)
-    limited = [{"message": "Too many requests", "path": ["matchedUser", "y2023"]}]
-    calls = _leetcode(monkeypatch, batch=_reply(user={**GOOD, "y2023": None}, errors=limited))
-    first, _second = _heatmap_twice()
-    assert first.json()["data"]["totalSubmissions"] == 4
-    assert first.headers["cache-control"] == "no-store"
-    assert calls["batch"] == 1  # the second request asks for 2023 alone
-    assert calls["single"] == [2023]
-
-
-def test_only_the_limited_year_is_not_asked_for_again(monkeypatch):
-    _real_app_store(monkeypatch)
-    monkeypatch.setitem(YEARS, 2025, '{"1735689600": 8}')
-    errors = [
-        {"message": "Too many requests", "path": ["matchedUser", "y2023"]},
-        {"message": "timeout", "path": ["matchedUser", "y2025"]},
-    ]
-    calls = _leetcode(
-        monkeypatch,
-        base={"submissionCalendar": "{}", "activeYears": [2023, 2024, 2025]},
-        batch=_reply(user={"y2023": None, "y2024": GOOD["y2024"], "y2025": None}, errors=errors),
-    )
-    with TestClient(_leetcode_app()) as client:
-        body = client.get("/alice/heatmap").json()
-    assert calls["single"] == [2025]
-    assert body["data"]["totalSubmissions"] == 4 + 8
-
-
-def _leetcode_app():
-    from app import app
-
-    return app
-
-
-def test_one_slow_year_does_not_hide_the_others(monkeypatch):
-    """The batch waits for its slowest year, so it times out as a whole."""
-    import json
-    import time
-
-    import httpx
-
-    from services import client as leetcode
-
-    _real_app_store(monkeypatch)
-    monkeypatch.setattr(leetcode, "BATCH_SECONDS", 0.05)
-    monkeypatch.setattr(leetcode, "RESPONSE_RESERVE", 0.3)
-    monkeypatch.setattr(runtime, "REQUEST_BUDGET_SECONDS", 0.8)
-
-    async def handler(request):
-        body = json.loads(request.content)
-        if "getUserYearHeatmaps" in body["query"] or body["variables"].get("year") == 2023:
-            await asyncio.sleep(60)
-        if "getUserYearHeatmap" in body["query"]:
-            return _reply(user={"userCalendar": GOOD["y2024"]})
-        return _reply(user={"username": "alice", "userCalendar": {"submissionCalendar": "{}", "activeYears": [2023, 2024]}})
-
-    monkeypatch.setattr(runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handler)))
-    started = time.monotonic()
-    with TestClient(_leetcode_app()) as client:
-        response = client.get("/alice/heatmap")
-    assert response.status_code == 200
-    assert response.json()["data"]["totalSubmissions"] == 4
-    assert response.headers["cache-control"] == "no-store"
-    assert time.monotonic() - started < 2
-
-
-def test_a_private_base_calendar_forgets_the_years(monkeypatch):
-    import httpx
-
-    from app import app
-
-    redis = _real_app_store(monkeypatch)
-    with TestClient(app) as client:
-        _leetcode(monkeypatch)
-        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
-        assert len(_source_entries(redis)) == 2
-        _age_all(redis)
-        private = httpx.MockTransport(lambda request: _reply(errors=PRIVATE))
-        monkeypatch.setattr(runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=private))
-        assert client.get("/alice/heatmap").status_code == 403
-    assert _source_entries(redis) == []
-
-
-def test_good_years_are_kept_while_another_one_fails(monkeypatch):
-    from app import app
-
-    redis = _real_app_store(monkeypatch)
-    with TestClient(app) as client:
-        # 2023 fails now, 2024 fails later. Each falls back to its own last answer.
-        _leetcode(monkeypatch, batch=_reply(user={**GOOD, "y2023": None}), single=_reply(500))
-        assert client.get("/alice/heatmap").json()["data"]["totalSubmissions"] == 4
-        _age_all(redis)
-        _leetcode(monkeypatch, batch=_reply(user={**FRESH, "y2024": None}), single=_reply(500))
-        response = client.get("/alice/heatmap")
-        assert response.json()["data"]["totalSubmissions"] == 1 + 4
-        assert response.headers["cache-control"] == "no-store"
-        # Storing the new 2023 must not have dropped the old 2024.
-        _age_all(redis, 400)
-        _leetcode(monkeypatch, batch=_reply(500), single=_reply(500))
-        assert client.get("/alice/heatmap").json()["data"]["totalSubmissions"] == 1 + 4
-
-
-def test_a_new_active_year_keeps_the_stored_ones(monkeypatch):
-    from app import app
-
-    redis = _real_app_store(monkeypatch)
-    monkeypatch.setitem(YEARS, 2025, '{"1735689600": 8}')
-    with TestClient(app) as client:
-        _leetcode(monkeypatch)
-        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
-        _age_all(redis)
-        base = {"submissionCalendar": "{}", "activeYears": [2023, 2024, 2025]}
-        new_year = {"y2025": {"submissionCalendar": YEARS[2025]}}
-        _leetcode(monkeypatch, base=base, batch=_reply(user=new_year), single=_reply(500))
-        response = client.get("/alice/heatmap")
-    assert response.json()["data"]["totalSubmissions"] == 2 + 4 + 8
-    assert response.json()["meta"]["source"]["status"] == "stale"
-
-
-def _aged(entry, seconds):
-    entry["at"] -= seconds
-    for part in entry["data"].values():
-        if isinstance(part, dict) and "at" in part:
-            part["at"] -= seconds
-    return entry
-
-
-def _age_all(redis, seconds=1000):
-    import json
-
-    for key in redis.keys("source:v1:*"):
-        if key.endswith(":lease"):
-            redis.delete(key)
-        else:
-            entry = _aged(json.loads(redis.get(key)), seconds)
-            redis.set(key, json.dumps(entry, separators=(",", ":")))
+    assert redis.keys("cache:*") == []
+    # Every lookup starts from the base, so the next one has to ask LeetCode,
+    # and an outage cannot bring the old calendar back.
+    for marker in redis.keys("invalid:*"):
+        redis.delete(marker)  # an unknown user is remembered for five minutes
+    calls = _leetcode(monkeypatch, base=_reply(500))
+    assert _heatmap().status_code == 502
+    assert calls["base"] == 1 and calls["years"] == []
 
 
 async def _age(redis, seconds=1000):
@@ -664,7 +482,7 @@ def test_an_answer_already_on_its_way_loses_to_a_refusal(monkeypatch):
 def test_an_empty_calendar_is_a_valid_answer(monkeypatch):
     _real_app_store(monkeypatch)
     _leetcode(monkeypatch, base={"submissionCalendar": "{}", "activeYears": []})
-    first, second = _heatmap_twice()
+    first, second = _heatmap(), _heatmap()
     assert first.status_code == 200 and first.json()["data"]["totalSubmissions"] == 0
     assert second.headers["x-cache"] == "HIT"
 
