@@ -261,18 +261,25 @@ class LeetCodeAPI:
         def decode(data):
             return LeetCodeAPI._year_calendar(LeetCodeAPI._matched_user(data).get("userCalendar"))
 
-        results = await asyncio.gather(*(
-            LeetCodeAPI._make_request_with_vars(
+        async def fetch(year):
+            data, error = await LeetCodeAPI._make_request_with_vars(
                 query, {"username": username, "year": year},
                 validate=lambda reply: decode(reply) is not None,
             )
-            for year in years
-        ))
-        errors = {error for _data, error in results}
-        for status, message in DEFINITE.items():
-            if message in errors:
-                raise HTTPException(status, message)
-        return {year: None if error else decode(data) for year, (data, error) in zip(years, results)}
+            for status, message in DEFINITE.items():
+                if error == message:
+                    raise HTTPException(status, message)
+            return None if error else decode(data)
+
+        tasks = [asyncio.create_task(fetch(year)) for year in years]
+        try:
+            # gather raises at the first refusal. Waiting for a slow year could end
+            # in a timeout, and the caller would never withdraw the base calendar.
+            return dict(zip(years, await asyncio.gather(*tasks)))
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     async def fetch_skill_stats(username):
