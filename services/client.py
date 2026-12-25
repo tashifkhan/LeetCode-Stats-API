@@ -187,6 +187,8 @@ class LeetCodeAPI:
             base_query, username, validate=LeetCodeAPI._has_base_calendar
         )
         if error:
+            if error == PRIVATE_CALENDAR:
+                await forget(LeetCodeAPI._source_key("years", {"username": username}))
             return None, error
 
         matched = json_data["data"]["matchedUser"]
@@ -287,23 +289,25 @@ class LeetCodeAPI:
             f"matchedUser(username: $username) {{\n{fields}\n}}\n}}"
         )
         found = dict.fromkeys(years)
+        # Refused or too slow means one call per year would only add load.
+        retry = True
         try:
             data = await LeetCodeAPI._post(query, {"username": username})
+        except HTTPException as exc:
+            data, retry = {}, exc.status_code not in (503, 504)
+        try:
             LeetCodeAPI._raise_definite_errors(data)
         except HTTPException as exc:
             if exc.status_code in DEFINITE:
                 raise
-            if exc.status_code in (503, 504):
-                # Refused or too slow. One call per year would only add load.
-                return found
-        else:
-            # An error on one year still leaves the others usable.
-            user, failed = LeetCodeAPI._matched_user(data), LeetCodeAPI._failed_fields(data)
-            for year in years:
-                if "*" not in failed and f"y{year}" not in failed:
-                    found[year] = LeetCodeAPI._year_calendar(user.get(f"y{year}"))
+            retry = False
+        # An error on one year, a rate limit too, still leaves the others usable.
+        user, failed = LeetCodeAPI._matched_user(data), LeetCodeAPI._failed_fields(data)
+        for year in years:
+            if "*" not in failed and f"y{year}" not in failed:
+                found[year] = LeetCodeAPI._year_calendar(user.get(f"y{year}"))
         missing = [year for year, calendar in found.items() if calendar is None]
-        if missing:
+        if missing and retry:
             found.update(await LeetCodeAPI._fetch_years_separately(username, missing))
         return found
 

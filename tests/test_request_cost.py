@@ -423,6 +423,34 @@ def test_old_data_fills_only_the_years_that_fail(monkeypatch, batch, single, tot
     assert response.headers["cache-control"] == "no-store"
 
 
+def test_a_rate_limit_on_one_year_keeps_the_others(monkeypatch):
+    _real_app_store(monkeypatch)
+    limited = [{"message": "Too many requests", "path": ["matchedUser", "y2023"]}]
+    calls = _leetcode(monkeypatch, batch=_reply(user={**GOOD, "y2023": None}, errors=limited))
+    first, _second = _heatmap_twice()
+    assert first.json()["data"]["totalSubmissions"] == 4
+    assert first.headers["cache-control"] == "no-store"
+    assert calls["batch"] == 1  # the second request asks for 2023 alone
+    assert calls["single"] == [2023]
+
+
+def test_a_private_base_calendar_forgets_the_years(monkeypatch):
+    import httpx
+
+    from app import app
+
+    redis = _real_app_store(monkeypatch)
+    with TestClient(app) as client:
+        _leetcode(monkeypatch)
+        assert client.get("/alice/heatmap?view=year&year=2023").status_code == 200
+        assert len(_source_entries(redis)) == 2
+        _age_all(redis)
+        private = httpx.MockTransport(lambda request: _reply(errors=PRIVATE))
+        monkeypatch.setattr(runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=private))
+        assert client.get("/alice/heatmap").status_code == 403
+    assert _source_entries(redis) == []
+
+
 def test_good_years_are_kept_while_another_one_fails(monkeypatch):
     from app import app
 
