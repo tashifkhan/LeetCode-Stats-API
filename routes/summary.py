@@ -3,6 +3,7 @@ from dataclasses import asdict
 
 from fastapi import APIRouter
 
+from core.runtime import clear_partial
 from models.stats import StatsResponse
 from models.canonical import make_envelope
 from services import canonical_mapper
@@ -20,6 +21,7 @@ async def get_summary(username: str):
         canonical_mapper.build_card(username, include_topics=False),
     )
     if error:
+        clear_partial()
         error_response = StatsResponse.error("error", error)
         return make_envelope(username, None, legacy=asdict(error_response), status="error", message=error)
 

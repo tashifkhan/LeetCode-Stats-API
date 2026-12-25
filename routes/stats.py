@@ -3,6 +3,7 @@ from dataclasses import asdict
 
 from fastapi import APIRouter, Query
 
+from core.runtime import clear_partial
 from models.canonical import make_envelope
 from models.stats import StatsResponse
 from services import canonical_mapper
@@ -25,6 +26,7 @@ async def get_stats_svg(
         fetch_user_stats(username), canonical_mapper._topics(username)
     )
     if error:
+        clear_partial()
         return error_svg_response(
             error,
             platform="leetcode",
@@ -48,6 +50,7 @@ async def get_stats(username: str):
     )
 
     if error:
+        clear_partial()
         error_response = StatsResponse.error("error", error)
         return make_envelope(
             username,
