@@ -15,6 +15,7 @@ from routes.stats import router as stats_router
 from routes.summary import router as summary_router
 from routes.topics import router as topics_router
 from routes.docs import router as docs_router
+from routes.docs_shared import add_docs_headers
 
 app = FastAPI(
     title="LeetCode Stats API",
@@ -37,6 +38,7 @@ app.add_middleware(
 
 # Custom docs landing page lives at "/"; the canonical router's canonical
 # endpoints are registered before the catch-all "/{username}" stats route.
+add_docs_headers(app)
 app.include_router(docs_router)
 app.include_router(contests_router)
 app.include_router(profile_router)
