@@ -200,31 +200,23 @@ class LeetCodeAPI:
         _merge(user_calendar.get("submissionCalendar"))
         active_years = user_calendar.get("activeYears") or []
 
-        year_query = """
-        query getUserYearHeatmap($username: String!, $year: Int!) {
-            matchedUser(username: $username) {
-                userCalendar(year: $year) {
-                    submissionCalendar
-                }
-            }
-        }
-        """
-
-        # Years are independent, so fetch them concurrently inside the request
-        # budget. Each year already falls back to stale cache on failure.
-        results = await asyncio.gather(*(
-            LeetCodeAPI._make_request_with_vars(year_query, {"username": username, "year": int(y)})
-            for y in active_years
-        ))
-        for year_data, year_error in results:
-            if year_error or not year_data:
-                continue
-            year_calendar = (
-                ((year_data.get("data") or {}).get("matchedUser") or {})
-                .get("userCalendar")
-                or {}
+        # One aliased query covers every year. If it fails, ask year by year so a
+        # single bad year cannot drop the rest.
+        years = [int(year) for year in active_years]
+        calendars = []
+        if years:
+            fields = "\n".join(f"y{year}: userCalendar(year: {year}) {{ submissionCalendar }}" for year in years)
+            data, error = await LeetCodeAPI._make_request(
+                "query getUserYearHeatmaps($username: String!) {\n"
+                f"matchedUser(username: $username) {{\n{fields}\n}}\n}}",
+                username,
             )
-            _merge(year_calendar.get("submissionCalendar"))
+            if not error and data:
+                calendars = list(((data.get("data") or {}).get("matchedUser") or {}).values())
+            else:
+                calendars = await LeetCodeAPI._fetch_years_separately(username, years)
+        for calendar in calendars:
+            _merge((calendar or {}).get("submissionCalendar"))
 
         return {
             "data": {
@@ -234,6 +226,27 @@ class LeetCodeAPI:
                 }
             }
         }, None
+
+    @staticmethod
+    async def _fetch_years_separately(username, years):
+        query = """
+        query getUserYearHeatmap($username: String!, $year: Int!) {
+            matchedUser(username: $username) {
+                userCalendar(year: $year) {
+                    submissionCalendar
+                }
+            }
+        }
+        """
+        results = await asyncio.gather(*(
+            LeetCodeAPI._make_request_with_vars(query, {"username": username, "year": year})
+            for year in years
+        ))
+        return [
+            ((data.get("data") or {}).get("matchedUser") or {}).get("userCalendar")
+            for data, error in results
+            if data and not error
+        ]
 
     @staticmethod
     async def fetch_skill_stats(username):
