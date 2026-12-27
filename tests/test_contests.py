@@ -153,7 +153,7 @@ class ContestEndpointTests(unittest.IsolatedAsyncioTestCase):
             patch("core.middleware.CacheRateLimitMiddleware._check_limits", allowed),
             patch("core.source.redis_enabled", return_value=False),
             patch("core.source.get_json", nothing),
-            patch("core.source.set_json", nothing),
+            patch("core.source.set_json_if_newer", nothing),
         ):
             async with real_client(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                 return await http.get(path)

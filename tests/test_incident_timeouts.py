@@ -38,6 +38,9 @@ class FakeStore:
         return True
 
     async def eval(self, script, numkeys, *args):
+        if script == cache.SET_IF_NEWER:
+            self.data[args[0]] = args[1]
+            return 1
         self.data.pop(args[0], None)
         return 1
 
@@ -131,9 +134,12 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
 
         first, _ = await self.run_in_request(lambda: LeetCodeAPI.fetch_contest_ranking("alice"), ok)
         self.assertEqual(first, (body, None))
-        # Age the entry past its fresh TTL so the next call refreshes.
+        # Age the entry past its fresh TTL, and the lease past its 10s, so the next call refreshes.
         for key, value in list(self.store.data.items()):
-            self.store.data[key] = value.replace('"at":', '"at":0,"old":')
+            if key.endswith(":lease"):
+                del self.store.data[key]
+            else:
+                self.store.data[key] = value.replace('"at":', '"at":0,"old":')
         second, current = await self.run_in_request(lambda: LeetCodeAPI.fetch_contest_ranking("alice"), broken)
         self.assertEqual(second, (body, None))
         self.assertEqual(current.meta["source"]["status"], "stale")
