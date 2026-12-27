@@ -302,13 +302,15 @@ Returns:
 
 ## API Documentation
 
-Detailed API documentation is available when the server is running by visiting:
+The service serves these pages on [leetcode-stats.tashif.codes](https://leetcode-stats.tashif.codes/):
 
-```
-GET /docs
-```
+- `/`: endpoints, parameters, example responses, the README card, rate limits and caching
+- `/playground`: run any endpoint in the browser
+- `/docs`, `/redoc` and `/openapi.json`: generated from the code, and marked `noindex`
+- `/robots.txt`, `/sitemap.xml` and `/llms.txt`: for crawlers and language models
 
-This provides an interactive documentation page with detailed information about all endpoints, parameters, and example responses.
+Edit the text in `routes/docs.py`. `routes/docs_shared.py`, `routes/docs_assets.py` and
+`tests/test_docs_seo.py` are byte-identical in every stats API repository.
 
 ## Error Handling
 
@@ -375,7 +377,7 @@ fetch(`https://leetcode-stats.tashif.codes/${username}`)
    ```
 
 The API will be available at `http://localhost:58352` (or pass `--port` to
-choose another). Interactive Swagger docs are at `/docs`, the custom dashboard at `/`.
+choose another). The docs page is at `/` and Swagger UI at `/docs`.
 
 ## Contributing
 
