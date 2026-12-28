@@ -211,7 +211,10 @@ GOOD = {f"y{year}": {"submissionCalendar": value} for year, value in YEARS.items
 ERROR_2023 = [{"message": "timeout", "path": ["matchedUser", "y2023"]}]
 
 
-def _leetcode(monkeypatch, *, base=None, batch=None, single=None):
+VALID = object()  # None is a reply worth testing, so it cannot mean "default"
+
+
+def _leetcode(monkeypatch, *, base=VALID, batch=None, single=None):
     """Answer LeetCode's three heatmap queries at the transport, and count them."""
     import json
 
@@ -230,7 +233,7 @@ def _leetcode(monkeypatch, *, base=None, batch=None, single=None):
             return single or httpx.Response(200, json={"data": {"matchedUser": {
                 "userCalendar": {"submissionCalendar": YEARS[year]}}}})
         calls["base"] += 1
-        calendar = {"submissionCalendar": "{}", "activeYears": [2023, 2024]} if base is None else base
+        calendar = {"submissionCalendar": "{}", "activeYears": [2023, 2024]} if base is VALID else base
         return httpx.Response(200, json={"data": {"matchedUser": {"username": "alice", "userCalendar": calendar}}})
 
     real = httpx.AsyncClient
@@ -257,6 +260,11 @@ def _heatmap_twice():
     (_reply(user={**GOOD, "y2023": None}), [2023]),
     (_reply(user={"y2024": GOOD["y2024"]}), [2023]),
     (_reply(user={**GOOD, "y2023": {"submissionCalendar": "not json"}}), [2023]),
+    (_reply(user={**GOOD, "y2023": {"submissionCalendar": '{"abc": 2}'}}), [2023]),
+    (_reply(user={**GOOD, "y2023": {"submissionCalendar": '{"1672531200": -2}'}}), [2023]),
+    # An error counts even beside a calendar that looks valid.
+    (_reply(user={**GOOD, "y2023": {"submissionCalendar": "{}"}}, errors=ERROR_2023), [2023]),
+    (_reply(user=GOOD, errors=[{"message": "timeout"}]), [2023, 2024]),
     # An error on one year must not throw away the other.
     (_reply(user={**GOOD, "y2023": None}, errors=ERROR_2023), [2023]),
 ])
@@ -288,18 +296,23 @@ def test_heatmap_with_a_missing_year_is_never_stored(monkeypatch):
     assert len(stored) == 1  # the base calendar
 
 
-@pytest.mark.parametrize("status", [401, 403, 429])
-def test_a_refused_batch_is_not_retried_year_by_year(monkeypatch, status):
+@pytest.mark.parametrize("batch", [
+    _reply(401), _reply(403), _reply(429),
+    _reply(errors=[{"message": "slow down", "extensions": {"code": "RATE_LIMITED"}}]),
+    _reply(errors=[{"message": "Too many requests"}]),
+])
+def test_a_refused_batch_is_not_retried_year_by_year(monkeypatch, batch):
     _real_app_store(monkeypatch)
-    calls = _leetcode(monkeypatch, batch=_reply(status))
+    calls = _leetcode(monkeypatch, batch=batch)
     first, _second = _heatmap_twice()
     assert first.headers["cache-control"] == "no-store"
     assert calls["single"] == []
 
 
 @pytest.mark.parametrize("base", [
-    False,
+    None,
     {"submissionCalendar": None, "activeYears": [2023]},
+    {"submissionCalendar": '{"abc": 2}', "activeYears": [2023]},
     {"submissionCalendar": "{}", "activeYears": None},
 ])
 def test_a_missing_base_calendar_is_an_error(monkeypatch, base):
@@ -310,6 +323,38 @@ def test_a_missing_base_calendar_is_an_error(monkeypatch, base):
         assert response.status_code == 502
         assert response.headers["cache-control"] == "no-store"
     assert calls["base"] == 2
+
+
+@pytest.mark.parametrize("status, served", [(403, None), (404, None), (502, "old")])
+def test_old_data_never_hides_a_definite_answer(monkeypatch, status, served):
+    from core import source
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        monkeypatch.setattr(source, "redis_enabled", lambda: True)
+        current = _request_state()
+        await _fetch(source, "old", current)
+        await _flush(current)
+        key = next(key for key in await redis.keys("source:v1:*") if not key.endswith(":lease"))
+        await redis.delete(key + ":lease")
+        entry = await cache.get_json(key)
+        await redis.set(key, cache.json.dumps({**entry, "at": entry["at"] - 1000}))
+
+        async def fails():
+            raise HTTPException(status, "no")
+
+        token = runtime.state.set(_request_state())
+        try:
+            if served:
+                assert await source.source("k", fails) == served
+            else:
+                with pytest.raises(HTTPException) as error:
+                    await source.source("k", fails)
+                assert error.value.status_code == status
+        finally:
+            runtime.state.reset(token)
+
+    asyncio.run(run())
 
 
 def test_an_empty_calendar_is_a_valid_answer(monkeypatch):

@@ -11,6 +11,8 @@ from config import Config
 
 PRIVATE_CALENDAR = "submission calendar is private"
 YEAR_RETRY_CONCURRENCY = 4
+MAX_TIMESTAMP = 4102444800  # the year 2100
+REFUSED = ("rate_limited", "rate limit", "throttled", "too many requests")
 
 
 class IncompleteYears(HTTPException):
@@ -216,9 +218,13 @@ class LeetCodeAPI:
         """One year as ``{timestamp: count}``, or None when it is missing or malformed."""
         try:
             calendar = json.loads(user_calendar["submissionCalendar"])
-            return {str(timestamp): int(count) for timestamp, count in calendar.items()}
+            valid = all(
+                0 <= int(timestamp) < MAX_TIMESTAMP and type(count) is int and count >= 0
+                for timestamp, count in calendar.items()
+            )
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
+        return calendar if valid else None
 
     @staticmethod
     def _matched_user(data):
@@ -248,12 +254,18 @@ class LeetCodeAPI:
 
         def decode(data):
             user = LeetCodeAPI._matched_user(data)
-            return {year: LeetCodeAPI._year_calendar(user.get(f"y{year}")) for year in years}
+            failed = LeetCodeAPI._failed_fields(data)
+            return {
+                year: None if "*" in failed or f"y{year}" in failed
+                else LeetCodeAPI._year_calendar(user.get(f"y{year}"))
+                for year in years
+            }
 
         async def produce():
             # An error on one year still leaves the others usable, so look at the
             # years themselves. Raising keeps a short answer out of the store.
             data = await LeetCodeAPI._post(query, variables)
+            LeetCodeAPI._raise_definite_errors(data)
             found = decode(data)
             if any(calendar is None for calendar in found.values()):
                 raise IncompleteYears(found)
@@ -324,7 +336,8 @@ class LeetCodeAPI:
 
     @staticmethod
     def _source_key(query, variables):
-        return "lc:" + query + json.dumps(variables, sort_keys=True)
+        # v2 replies are checked before they are stored.
+        return "lc:v2:" + query + json.dumps(variables, sort_keys=True)
 
     @staticmethod
     async def _post(query, variables):
@@ -350,6 +363,30 @@ class LeetCodeAPI:
         return data
 
     @staticmethod
+    def _raise_definite_errors(data):
+        """Raise for GraphQL errors that settle the whole request."""
+        errors = [error for error in data.get("errors") or [] if isinstance(error, dict)]
+        text = " ".join(
+            f"{error.get('message')} {error.get('type')} {error.get('extensions')}" for error in errors
+        ).lower()
+        if "does not exist" in text:
+            raise HTTPException(404, "user does not exist")
+        # LeetCode also nulls matchedUser here, but the user is real.
+        if "no permission to check the calendar" in text:
+            raise HTTPException(403, PRIVATE_CALENDAR)
+        if any(marker in text for marker in REFUSED):
+            raise HTTPException(503, "LeetCode upstream unavailable")
+
+    @staticmethod
+    def _failed_fields(data):
+        """Fields of matchedUser that GraphQL errors name, or "*" when one covers everything."""
+        failed = set()
+        for error in data.get("errors") or []:
+            path = (error.get("path") if isinstance(error, dict) else None) or []
+            failed.add(path[1] if len(path) > 1 else "*")
+        return failed
+
+    @staticmethod
     async def _make_request_with_vars(query, variables, validate=None):
         """Return ``(json, None)`` or ``(None, message)``, the contract every caller uses.
 
@@ -359,17 +396,10 @@ class LeetCodeAPI:
         """
         async def fetch():
             data = await LeetCodeAPI._post(query, variables)
-            errors = data.get("errors")
-            matched_missing = "matchedUser" in (data.get("data") or {}) and data["data"]["matchedUser"] is None
-            if errors:
-                messages = " ".join(str((e or {}).get("message", "")) for e in errors if isinstance(e, dict)).lower()
-                if "does not exist" in messages:
-                    raise HTTPException(404, "user does not exist")
-                # LeetCode also nulls matchedUser here, but the user is real.
-                if "no permission to check the calendar" in messages:
-                    raise HTTPException(403, PRIVATE_CALENDAR)
+            LeetCodeAPI._raise_definite_errors(data)
+            if data.get("errors"):
                 raise HTTPException(502, "LeetCode GraphQL request failed")
-            if matched_missing:
+            if "matchedUser" in (data.get("data") or {}) and data["data"]["matchedUser"] is None:
                 raise HTTPException(404, "user does not exist")
             if validate and not validate(data):
                 raise HTTPException(502, "Invalid LeetCode upstream response")
