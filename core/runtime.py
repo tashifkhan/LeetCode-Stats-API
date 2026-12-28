@@ -48,6 +48,13 @@ def mark_partial():
         current.meta.setdefault("source", {"status": "partial"})
 
 
+def clear_partial():
+    """Drop the note when the whole answer is an error, so its body keeps its shape."""
+    current = state.get()
+    if current and current.meta.get("source") == {"status": "partial"}:
+        del current.meta["source"]
+
+
 @lru_cache(maxsize=1)
 def ssl_context():
     """Loading the CA bundle is most of the cost of a new client, so do it once."""

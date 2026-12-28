@@ -184,8 +184,19 @@ def test_stalled_deferred_write_is_bounded(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("batch_fails", [False, True])
-def test_heatmap_years_share_one_query_and_fall_back(monkeypatch, batch_fails):
+YEARS = {2023: '{"1": 2}', 2024: '{"3": 4}'}
+
+
+@pytest.mark.parametrize("batch, retry_works, retried, complete", [
+    ("good", True, 0, True),
+    ("fails", True, 2, True),
+    ("null year", True, 1, True),
+    ("missing year", True, 1, True),
+    ("malformed year", True, 1, True),
+    ("null year", False, 1, False),
+    ("fails", False, 2, False),
+])
+def test_heatmap_years_are_complete_or_marked_partial(monkeypatch, batch, retry_works, retried, complete):
     from services.client import LeetCodeAPI
 
     calls = []
@@ -193,21 +204,56 @@ def test_heatmap_years_share_one_query_and_fall_back(monkeypatch, batch_fails):
     async def request(query, variables):
         calls.append(query)
         if "y2023:" in query:
-            if batch_fails:
+            if batch == "fails":
                 return None, "LeetCode upstream unavailable"
-            return {"data": {"matchedUser": {
-                "y2023": {"submissionCalendar": '{"1": 2}'}, "y2024": {"submissionCalendar": '{"3": 4}'}}}}, None
+            years = {f"y{year}": {"submissionCalendar": value} for year, value in YEARS.items()}
+            if batch == "null year":
+                years["y2023"] = None
+            elif batch == "missing year":
+                del years["y2023"]
+            elif batch == "malformed year":
+                years["y2023"] = {"submissionCalendar": "not json"}
+            return {"data": {"matchedUser": years}}, None
         if "$year" in query:
-            stamp = {2023: '{"1": 2}', 2024: '{"3": 4}'}[variables["year"]]
-            return {"data": {"matchedUser": {"userCalendar": {"submissionCalendar": stamp}}}}, None
+            if not retry_works:
+                return None, "LeetCode upstream unavailable"
+            return {"data": {"matchedUser": {"userCalendar": {"submissionCalendar": YEARS[variables["year"]]}}}}, None
         return {"data": {"matchedUser": {"username": "alice", "userCalendar": {
             "submissionCalendar": "{}", "activeYears": [2023, 2024]}}}}, None
 
     monkeypatch.setattr(LeetCodeAPI, "_make_request_with_vars", staticmethod(request))
-    data, error = asyncio.run(LeetCodeAPI.fetch_user_heatmap("alice"))
-    assert error is None
-    assert data["data"]["matchedUser"]["submissionCalendar"] == {"1": 2, "3": 4}
-    assert len(calls) == (4 if batch_fails else 2)
+
+    async def run():
+        current = _request_state()
+        token = runtime.state.set(current)
+        try:
+            return await LeetCodeAPI.fetch_user_heatmap("alice"), current.meta
+        finally:
+            runtime.state.reset(token)
+
+    (data, error), meta = asyncio.run(run())
+    calendar = data["data"]["matchedUser"]["submissionCalendar"]
+    assert error is None and len(calls) == 2 + retried
+    if complete:
+        assert calendar == {"1": 2, "3": 4} and meta == {}
+    else:
+        # The middleware never stores an answer that carries this note.
+        assert calendar != {"1": 2, "3": 4} and meta == {"source": {"status": "partial"}}
+
+
+@pytest.mark.parametrize("path", ["/ghost", "/ghost/stats"])
+def test_unknown_user_keeps_the_error_shape(store, monkeypatch, path):
+    from app import app
+    from services.client import LeetCodeAPI
+
+    async def missing(query, variables):
+        return None, "user does not exist"
+
+    monkeypatch.setattr(LeetCodeAPI, "_make_request_with_vars", staticmethod(missing))
+    with TestClient(app) as client:
+        response = client.get(path)
+    assert response.status_code == 404
+    assert "meta" not in response.json()
 
 
 def test_large_envelopes_keep_the_same_json():

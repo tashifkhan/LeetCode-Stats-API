@@ -200,23 +200,25 @@ class LeetCodeAPI:
         _merge(user_calendar.get("submissionCalendar"))
         active_years = user_calendar.get("activeYears") or []
 
-        # One aliased query covers every year. If it fails, ask year by year so a
-        # single bad year cannot drop the rest.
+        # One aliased query covers every year. Ask again for any year it lacks, and
+        # if one stays missing, do not let the short calendar be cached.
         years = [int(year) for year in active_years]
-        calendars = []
         if years:
             fields = "\n".join(f"y{year}: userCalendar(year: {year}) {{ submissionCalendar }}" for year in years)
-            data, error = await LeetCodeAPI._make_request(
+            data, _error = await LeetCodeAPI._make_request(
                 "query getUserYearHeatmaps($username: String!) {\n"
                 f"matchedUser(username: $username) {{\n{fields}\n}}\n}}",
                 username,
             )
-            if not error and data:
-                calendars = list(((data.get("data") or {}).get("matchedUser") or {}).values())
-            else:
-                calendars = await LeetCodeAPI._fetch_years_separately(username, years)
-        for calendar in calendars:
-            _merge((calendar or {}).get("submissionCalendar"))
+            found = ((data or {}).get("data") or {}).get("matchedUser") or {}
+            calendars = {year: LeetCodeAPI._year_calendar(found.get(f"y{year}")) for year in years}
+            missing = [year for year, calendar in calendars.items() if calendar is None]
+            if missing:
+                calendars.update(await LeetCodeAPI._fetch_years_separately(username, missing))
+            if any(calendar is None for calendar in calendars.values()):
+                mark_partial()
+            for calendar in calendars.values():
+                _merge(calendar)
 
         return {
             "data": {
@@ -226,6 +228,15 @@ class LeetCodeAPI:
                 }
             }
         }, None
+
+    @staticmethod
+    def _year_calendar(user_calendar):
+        """The decoded calendar of one year, or None when it is missing or malformed."""
+        try:
+            calendar = json.loads((user_calendar or {})["submissionCalendar"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return calendar if isinstance(calendar, dict) else None
 
     @staticmethod
     async def _fetch_years_separately(username, years):
@@ -242,11 +253,12 @@ class LeetCodeAPI:
             LeetCodeAPI._make_request_with_vars(query, {"username": username, "year": year})
             for year in years
         ))
-        return [
-            ((data.get("data") or {}).get("matchedUser") or {}).get("userCalendar")
-            for data, error in results
-            if data and not error
-        ]
+        return {
+            year: LeetCodeAPI._year_calendar(
+                (((data or {}).get("data") or {}).get("matchedUser") or {}).get("userCalendar")
+            )
+            for year, (data, _error) in zip(years, results)
+        }
 
     @staticmethod
     async def fetch_skill_stats(username):
