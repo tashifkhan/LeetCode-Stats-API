@@ -325,8 +325,51 @@ def test_a_missing_base_calendar_is_an_error(monkeypatch, base):
     assert calls["base"] == 2
 
 
-@pytest.mark.parametrize("status, served", [(403, None), (404, None), (502, "old")])
-def test_old_data_never_hides_a_definite_answer(monkeypatch, status, served):
+PRIVATE = [{"message": "no permission to check the calendar."}]
+MISSING = [{"message": "That user does not exist."}]
+
+
+@pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
+@pytest.mark.parametrize("batch_knows", [True, False])
+def test_a_definite_answer_for_the_years_ends_the_request(monkeypatch, errors, status, batch_knows):
+    """The base calendar can still be stored from when the calendar was public."""
+    redis = _real_app_store(monkeypatch)
+    definite = _reply(errors=errors)
+    calls = _leetcode(monkeypatch, batch=definite if batch_knows else _reply(500), single=definite)
+    first, _second = _heatmap_twice()
+    assert first.status_code == status
+    assert first.headers["cache-control"] == "no-store"
+    assert redis.keys("cache:*") == []
+    if batch_knows:
+        assert calls["single"] == []
+
+
+async def _age(redis, seconds=1000):
+    """Make the stored entry old enough to refresh, and let its lease run out."""
+    keys = await redis.keys("source:v1:*")
+    for lease in [key for key in keys if key.endswith(":lease")]:
+        await redis.delete(lease)
+    key = next(key for key in keys if not key.endswith(":lease"))
+    entry = await cache.get_json(key)
+    await redis.set(key, cache.json.dumps({**entry, "at": entry["at"] - seconds}, separators=(",", ":")))
+    return key
+
+
+async def _fail(source, status):
+    async def fails():
+        raise HTTPException(status, "no")
+
+    current = _request_state()
+    token = runtime.state.set(current)
+    try:
+        return await source.source("k", fails)
+    finally:
+        await runtime.run_deferred(current)
+        runtime.state.reset(token)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_old_data_never_hides_a_definite_answer(monkeypatch, status):
     from core import source
 
     async def run():
@@ -335,24 +378,45 @@ def test_old_data_never_hides_a_definite_answer(monkeypatch, status, served):
         current = _request_state()
         await _fetch(source, "old", current)
         await _flush(current)
-        key = next(key for key in await redis.keys("source:v1:*") if not key.endswith(":lease"))
-        await redis.delete(key + ":lease")
+        key = await _age(redis)
+        assert await _fail(source, 502) == "old"  # an outage may use old data
+        with pytest.raises(HTTPException) as error:
+            await _fail(source, status)
+        assert error.value.status_code == status
+        # A later outage must not bring it back.
+        assert await redis.get(key) is None
+        with pytest.raises(HTTPException) as error:
+            await _fail(source, 502)
+        assert error.value.status_code == 502
+
+    asyncio.run(run())
+
+
+def test_a_definite_answer_keeps_a_newer_entry(monkeypatch):
+    from core import source
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        monkeypatch.setattr(source, "redis_enabled", lambda: True)
+        current = _request_state()
+        await _fetch(source, "old", current)
+        await _flush(current)
+        key = await _age(redis)
         entry = await cache.get_json(key)
-        await redis.set(key, cache.json.dumps({**entry, "at": entry["at"] - 1000}))
 
-        async def fails():
-            raise HTTPException(status, "no")
+        async def fails_while_another_request_stores():
+            await cache.set_json_if_newer(key, {"at": entry["at"] + 500, "data": "new"}, 3600)
+            raise HTTPException(403, "no")
 
-        token = runtime.state.set(_request_state())
+        current = _request_state()
+        token = runtime.state.set(current)
         try:
-            if served:
-                assert await source.source("k", fails) == served
-            else:
-                with pytest.raises(HTTPException) as error:
-                    await source.source("k", fails)
-                assert error.value.status_code == status
+            with pytest.raises(HTTPException):
+                await source.source("k", fails_while_another_request_stores)
+            await runtime.run_deferred(current)
         finally:
             runtime.state.reset(token)
+        assert (await cache.get_json(key))["data"] == "new"
 
     asyncio.run(run())
 

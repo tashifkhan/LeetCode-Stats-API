@@ -9,6 +9,13 @@ from core.cache import command, get_json, set_json_if_newer, redis_enabled
 from core.runtime import defer, once, remaining, state
 
 RELEASE = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
+# Deletes the entry a request read, unless a newer one has replaced it.
+DROP_OLD = """
+local head = redis.call('GETRANGE', KEYS[1], 0, 40)
+local at = tonumber(string.match(head, '^{"at":([%d%.]+)'))
+if at and at > tonumber(ARGV[1]) then return 0 end
+return redis.call('DEL', KEYS[1])
+"""
 # Kept back from a deferred write so a failed one can still release its lease.
 RELEASE_RESERVE = 0.2
 
@@ -54,6 +61,9 @@ async def source(key, producer, ttl=300, stale_ttl=3600):
         except (HTTPException, TimeoutError) as exc:
             # A missing user or a calendar made private is an answer. Old data must not hide it.
             definite = isinstance(exc, HTTPException) and exc.status_code in (403, 404)
+            if definite and cached:
+                # Nor may a later outage bring it back.
+                await defer(lambda: command("eval", DROP_OLD, 1, key, repr(float(cached.get("at", 0)))))
             if cached and not definite:
                 current = state.get()
                 if current: current.meta['source'] = {'status': 'stale', 'updatedAt': cached.get('at')}
