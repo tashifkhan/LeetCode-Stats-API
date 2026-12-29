@@ -31,7 +31,6 @@ class RequestState:
     tasks: dict = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
     deferred: list = field(default_factory=list)
-    forgotten: set = field(default_factory=set)
 
 
 state: ContextVar[RequestState | None] = ContextVar("stats_request", default=None)
