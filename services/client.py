@@ -5,7 +5,7 @@ import asyncio
 from fastapi import HTTPException
 
 from core.runtime import http_client, mark_partial, remaining
-from core.source import source
+from core.source import forget, source
 
 from config import Config
 
@@ -203,7 +203,10 @@ class LeetCodeAPI:
         try:
             calendars = await LeetCodeAPI._fetch_years(username, years) if years else {}
         except HTTPException as exc:
-            # The calendar went private, or the user went away, since the base was stored.
+            # The calendar went private, or the user went away, since the base was
+            # stored. Every lookup starts from the base, so without it the next one
+            # has to ask LeetCode again.
+            await forget(LeetCodeAPI._source_key(base_query, {"username": username}))
             return None, str(exc.detail)
         if any(calendar is None for calendar in calendars.values()):
             # Do not let a short calendar be cached.
@@ -319,6 +322,8 @@ class LeetCodeAPI:
                 data, error = await LeetCodeAPI._make_request_with_vars(
                     query, {"username": username, "year": year},
                     validate=lambda reply: decode(reply) is not None,
+                    # A year stored here could outlive the calendar going private.
+                    store=False,
                 )
             if error in DEFINITE.values():
                 settled.append(error)
@@ -404,7 +409,7 @@ class LeetCodeAPI:
         return failed
 
     @staticmethod
-    async def _make_request_with_vars(query, variables, validate=None):
+    async def _make_request_with_vars(query, variables, validate=None, store=True):
         """Return ``(json, None)`` or ``(None, message)``, the contract every caller uses.
 
         Failures raise inside the producer so ``source`` can fall back to stale
@@ -423,7 +428,7 @@ class LeetCodeAPI:
             return data
 
         try:
-            data = await source(LeetCodeAPI._source_key(query, variables), fetch)
+            data = await (source(LeetCodeAPI._source_key(query, variables), fetch) if store else fetch())
         except HTTPException as exc:
             return None, str(exc.detail)
         return data, None

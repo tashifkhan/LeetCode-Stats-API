@@ -23,6 +23,11 @@ async def _store(key, entry, ttl, owner):
     """Write once the response is out. The entry outlives the 10s lease, so the
     lease only has to be released when the write fails."""
     async def write():
+        current = state.get()
+        if current and key in current.forgotten:
+            if owner:
+                await command("eval", RELEASE, 1, key + ":lease", owner)
+            return
         try:
             stored = await asyncio.wait_for(
                 set_json_if_newer(key, entry, ttl), max(0.05, remaining() - RELEASE_RESERVE)
@@ -35,8 +40,21 @@ async def _store(key, entry, ttl, owner):
     await defer(write)
 
 
+def _store_key(key):
+    return "source:v1:" + hashlib.sha256(key.encode()).hexdigest()
+
+
+async def forget(key):
+    """Delete an entry, and skip the write if this request was about to store it."""
+    key = _store_key(key)
+    current = state.get()
+    if current:
+        current.forgotten.add(key)
+    await command("delete", key)
+
+
 async def source(key, producer, ttl=300, stale_ttl=3600):
-    key = 'source:v1:' + hashlib.sha256(key.encode()).hexdigest()
+    key = _store_key(key)
     async def load():
         cached = await get_json(key)
         if cached and time.time() - cached.get('at', 0) < ttl:
