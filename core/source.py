@@ -11,6 +11,8 @@ from core.runtime import defer, once, remaining, state
 RELEASE = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
 # Kept back from a deferred write so a failed one can still release its lease.
 RELEASE_RESERVE = 0.2
+FRESH_SECONDS = 300
+STALE_SECONDS = 3600
 
 async def _store(key, entry, ttl, owner):
     """Write once the response is out. The entry outlives the 10s lease, so the
@@ -32,7 +34,7 @@ def _store_key(key):
     return "source:v1:" + hashlib.sha256(key.encode()).hexdigest()
 
 
-async def forget(key, ttl=3600):
+async def forget(key, ttl=STALE_SECONDS):
     """Replace an entry with an empty one dated now.
 
     Deleting it would let a slower request, which fetched the data before it was
@@ -44,7 +46,25 @@ async def forget(key, ttl=3600):
     await defer(lambda: set_json_if_newer(key, entry, ttl))
 
 
-async def source(key, producer, ttl=300, stale_ttl=3600):
+async def read_parts(key):
+    """The parts kept under one key as ``{name: {"at": ..., "data": ...}}``.
+
+    For data that is fetched in pieces, where each piece has its own age.
+    """
+    entry = await get_json(_store_key(key))
+    parts = (entry or {}).get("data")
+    return {
+        name: part for name, part in (parts if isinstance(parts, dict) else {}).items()
+        if time.time() - part["at"] < STALE_SECONDS
+    }
+
+
+async def write_parts(key, parts, at):
+    """Store all parts at once. ``at`` is when the newest of them was asked for."""
+    await _store(_store_key(key), {"at": at, "data": parts}, STALE_SECONDS, None)
+
+
+async def source(key, producer, ttl=FRESH_SECONDS, stale_ttl=STALE_SECONDS):
     name, key = key, _store_key(key)
     async def load():
         cached = await get_json(key)

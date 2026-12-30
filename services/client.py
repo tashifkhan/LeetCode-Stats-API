@@ -1,11 +1,12 @@
 import json
+import time
 
 import httpx
 import asyncio
 from fastapi import HTTPException
 
-from core.runtime import http_client, mark_partial, remaining
-from core.source import forget, source
+from core.runtime import http_client, mark_partial, mark_stale, remaining
+from core.source import FRESH_SECONDS, forget, read_parts, source, write_parts
 
 from config import Config
 
@@ -16,14 +17,6 @@ DEFINITE = {403: PRIVATE_CALENDAR, 404: UNKNOWN_USER}
 YEAR_RETRY_CONCURRENCY = 4
 MAX_TIMESTAMP = 4102444800  # the year 2100
 REFUSED = ("rate_limited", "rate limit", "throttled", "too many requests")
-
-
-class IncompleteYears(HTTPException):
-    """Some years of a batch are missing. ``found`` holds the rest."""
-
-    def __init__(self, found):
-        super().__init__(502, "Incomplete LeetCode calendar")
-        self.found = found
 
 
 class LeetCodeAPI:
@@ -251,48 +244,64 @@ class LeetCodeAPI:
 
     @staticmethod
     async def _fetch_years(username, years):
-        """Every year in one aliased query, then only the years it lacks.
+        """``{year: calendar}``, with None for a year that is missing everywhere.
 
-        Returns ``{year: calendar}`` with None for a year that stays missing. A
-        private calendar or a missing user raises.
+        Every year is stored with its own age, so one that fails falls back to its
+        last good answer and the others stay current. A private calendar or a
+        missing user raises.
         """
+        key = LeetCodeAPI._source_key("years", {"username": username})
+        parts = await read_parts(key)
+        started = time.time()
+        due = [
+            year for year in years
+            if str(year) not in parts or started - parts[str(year)]["at"] >= FRESH_SECONDS
+        ]
+        found = {}
+        if due:
+            try:
+                found = await LeetCodeAPI._ask_for_years(username, due)
+            except HTTPException:
+                await forget(key)
+                raise
+        new = {
+            str(year): {"at": started, "data": calendar}
+            for year, calendar in found.items() if calendar is not None
+        }
+        if new:
+            await write_parts(key, {**parts, **new}, started)
+        for year in due:
+            if str(year) not in new and str(year) in parts:
+                mark_stale(parts[str(year)]["at"])
+        parts.update(new)
+        return {year: parts.get(str(year), {}).get("data") for year in years}
+
+    @staticmethod
+    async def _ask_for_years(username, years):
+        """One aliased query, then only the years it lacks. None marks a missing year."""
+        if len(years) == 1:
+            return await LeetCodeAPI._fetch_years_separately(username, years)
         fields = "\n".join(f"y{year}: userCalendar(year: {year}) {{ submissionCalendar }}" for year in years)
         query = (
             "query getUserYearHeatmaps($username: String!) {\n"
             f"matchedUser(username: $username) {{\n{fields}\n}}\n}}"
         )
-        variables = {"username": username}
-
-        def decode(data):
-            user = LeetCodeAPI._matched_user(data)
-            failed = LeetCodeAPI._failed_fields(data)
-            return {
-                year: None if "*" in failed or f"y{year}" in failed
-                else LeetCodeAPI._year_calendar(user.get(f"y{year}"))
-                for year in years
-            }
-
-        async def produce():
-            # An error on one year still leaves the others usable, so look at the
-            # years themselves. Raising keeps a short answer out of the store.
-            data = await LeetCodeAPI._post(query, variables)
-            LeetCodeAPI._raise_definite_errors(data)
-            found = decode(data)
-            if any(calendar is None for calendar in found.values()):
-                raise IncompleteYears(found)
-            return data
-
+        found = dict.fromkeys(years)
         try:
-            found = decode(await source(LeetCodeAPI._source_key(query, variables), produce))
-        except IncompleteYears as exc:
-            found = exc.found
+            data = await LeetCodeAPI._post(query, {"username": username})
+            LeetCodeAPI._raise_definite_errors(data)
         except HTTPException as exc:
             if exc.status_code in DEFINITE:
                 raise
-            found = dict.fromkeys(years)
             if exc.status_code in (503, 504):
                 # Refused or too slow. One call per year would only add load.
                 return found
+        else:
+            # An error on one year still leaves the others usable.
+            user, failed = LeetCodeAPI._matched_user(data), LeetCodeAPI._failed_fields(data)
+            for year in years:
+                if "*" not in failed and f"y{year}" not in failed:
+                    found[year] = LeetCodeAPI._year_calendar(user.get(f"y{year}"))
         missing = [year for year, calendar in found.items() if calendar is None]
         if missing:
             found.update(await LeetCodeAPI._fetch_years_separately(username, missing))
@@ -322,7 +331,7 @@ class LeetCodeAPI:
                 data, error = await LeetCodeAPI._make_request_with_vars(
                     query, {"username": username, "year": year},
                     validate=lambda reply: decode(reply) is not None,
-                    # A year stored here could outlive the calendar going private.
+                    # _fetch_years stores the years together.
                     store=False,
                 )
             if error in DEFINITE.values():
