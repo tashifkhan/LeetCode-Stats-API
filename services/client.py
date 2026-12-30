@@ -15,6 +15,8 @@ UNKNOWN_USER = "user does not exist"
 # Answers that settle the request. Asking again cannot change them.
 DEFINITE = {403: PRIVATE_CALENDAR, 404: UNKNOWN_USER}
 YEAR_RETRY_CONCURRENCY = 4
+BATCH_SECONDS = 2.5
+RESPONSE_RESERVE = 1.0  # kept back from year retries to build the answer
 MAX_TIMESTAMP = 4102444800  # the year 2100
 REFUSED = ("rate_limited", "rate limit", "throttled", "too many requests")
 
@@ -289,25 +291,32 @@ class LeetCodeAPI:
             f"matchedUser(username: $username) {{\n{fields}\n}}\n}}"
         )
         found = dict.fromkeys(years)
-        # Refused or too slow means one call per year would only add load.
-        retry = True
+        limited = set()  # asking again for these would only add load
         try:
-            data = await LeetCodeAPI._post(query, {"username": username})
-        except HTTPException as exc:
-            data, retry = {}, exc.status_code not in (503, 504)
+            # One slow year holds up the whole batch, so leave time to ask for the others.
+            data = await asyncio.wait_for(
+                LeetCodeAPI._post(query, {"username": username}), min(BATCH_SECONDS, remaining())
+            )
+        except (HTTPException, asyncio.TimeoutError) as exc:
+            data = {}
+            if isinstance(exc, HTTPException) and exc.status_code == 503:
+                limited.add("*")
         try:
             LeetCodeAPI._raise_definite_errors(data)
         except HTTPException as exc:
             if exc.status_code in DEFINITE:
                 raise
-            retry = False
+            limited |= LeetCodeAPI._failed_fields(data, REFUSED)
         # An error on one year, a rate limit too, still leaves the others usable.
         user, failed = LeetCodeAPI._matched_user(data), LeetCodeAPI._failed_fields(data)
         for year in years:
             if "*" not in failed and f"y{year}" not in failed:
                 found[year] = LeetCodeAPI._year_calendar(user.get(f"y{year}"))
-        missing = [year for year, calendar in found.items() if calendar is None]
-        if missing and retry:
+        missing = [
+            year for year, calendar in found.items()
+            if calendar is None and not limited & {"*", f"y{year}"}
+        ]
+        if missing:
             found.update(await LeetCodeAPI._fetch_years_separately(username, missing))
         return found
 
@@ -330,14 +339,18 @@ class LeetCodeAPI:
 
         async def fetch(year):
             async with semaphore:
-                if settled or remaining() < 1.0:
+                left = remaining() - RESPONSE_RESERVE
+                if settled or left <= 0:
                     return None
-                data, error = await LeetCodeAPI._make_request_with_vars(
-                    query, {"username": username, "year": year},
-                    validate=lambda reply: decode(reply) is not None,
-                    # _fetch_years stores the years together.
-                    store=False,
-                )
+                try:
+                    data, error = await asyncio.wait_for(LeetCodeAPI._make_request_with_vars(
+                        query, {"username": username, "year": year},
+                        validate=lambda reply: decode(reply) is not None,
+                        # _fetch_years stores the years together.
+                        store=False,
+                    ), left)
+                except asyncio.TimeoutError:
+                    return None
             if error in DEFINITE.values():
                 settled.append(error)
             return None if error else decode(data)
@@ -401,9 +414,7 @@ class LeetCodeAPI:
     def _raise_definite_errors(data):
         """Raise for GraphQL errors that settle the whole request."""
         errors = [error for error in data.get("errors") or [] if isinstance(error, dict)]
-        text = " ".join(
-            f"{error.get('message')} {error.get('type')} {error.get('extensions')}" for error in errors
-        ).lower()
+        text = " ".join(map(LeetCodeAPI._error_text, errors))
         if "does not exist" in text:
             raise HTTPException(404, UNKNOWN_USER)
         # LeetCode also nulls matchedUser here, but the user is real.
@@ -413,12 +424,21 @@ class LeetCodeAPI:
             raise HTTPException(503, "LeetCode upstream unavailable")
 
     @staticmethod
-    def _failed_fields(data):
-        """Fields of matchedUser that GraphQL errors name, or "*" when one covers everything."""
+    def _error_text(error):
+        return f"{error.get('message')} {error.get('type')} {error.get('extensions')}".lower()
+
+    @staticmethod
+    def _failed_fields(data, markers=("",)):
+        """Fields of matchedUser that errors with one of ``markers`` name.
+
+        "*" stands for an error that covers everything.
+        """
         failed = set()
         for error in data.get("errors") or []:
-            path = (error.get("path") if isinstance(error, dict) else None) or []
-            failed.add(path[1] if len(path) > 1 else "*")
+            error = error if isinstance(error, dict) else {}
+            if any(marker in LeetCodeAPI._error_text(error) for marker in markers):
+                path = error.get("path") or []
+                failed.add(path[1] if len(path) > 1 else "*")
         return failed
 
     @staticmethod

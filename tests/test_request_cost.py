@@ -434,6 +434,62 @@ def test_a_rate_limit_on_one_year_keeps_the_others(monkeypatch):
     assert calls["single"] == [2023]
 
 
+def test_only_the_limited_year_is_not_asked_for_again(monkeypatch):
+    _real_app_store(monkeypatch)
+    monkeypatch.setitem(YEARS, 2025, '{"1735689600": 8}')
+    errors = [
+        {"message": "Too many requests", "path": ["matchedUser", "y2023"]},
+        {"message": "timeout", "path": ["matchedUser", "y2025"]},
+    ]
+    calls = _leetcode(
+        monkeypatch,
+        base={"submissionCalendar": "{}", "activeYears": [2023, 2024, 2025]},
+        batch=_reply(user={"y2023": None, "y2024": GOOD["y2024"], "y2025": None}, errors=errors),
+    )
+    with TestClient(_leetcode_app()) as client:
+        body = client.get("/alice/heatmap").json()
+    assert calls["single"] == [2025]
+    assert body["data"]["totalSubmissions"] == 4 + 8
+
+
+def _leetcode_app():
+    from app import app
+
+    return app
+
+
+def test_one_slow_year_does_not_hide_the_others(monkeypatch):
+    """The batch waits for its slowest year, so it times out as a whole."""
+    import json
+    import time
+
+    import httpx
+
+    from services import client as leetcode
+
+    _real_app_store(monkeypatch)
+    monkeypatch.setattr(leetcode, "BATCH_SECONDS", 0.05)
+    monkeypatch.setattr(leetcode, "RESPONSE_RESERVE", 0.3)
+    monkeypatch.setattr(runtime, "REQUEST_BUDGET_SECONDS", 0.8)
+
+    async def handler(request):
+        body = json.loads(request.content)
+        if "getUserYearHeatmaps" in body["query"] or body["variables"].get("year") == 2023:
+            await asyncio.sleep(60)
+        if "getUserYearHeatmap" in body["query"]:
+            return _reply(user={"userCalendar": GOOD["y2024"]})
+        return _reply(user={"username": "alice", "userCalendar": {"submissionCalendar": "{}", "activeYears": [2023, 2024]}})
+
+    monkeypatch.setattr(runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handler)))
+    started = time.monotonic()
+    with TestClient(_leetcode_app()) as client:
+        response = client.get("/alice/heatmap")
+    assert response.status_code == 200
+    assert response.json()["data"]["totalSubmissions"] == 4
+    assert response.headers["cache-control"] == "no-store"
+    assert time.monotonic() - started < 2
+
+
 def test_a_private_base_calendar_forgets_the_years(monkeypatch):
     import httpx
 
