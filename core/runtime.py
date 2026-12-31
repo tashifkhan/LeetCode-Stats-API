@@ -48,13 +48,6 @@ def mark_partial():
         current.meta.setdefault("source", {"status": "partial"})
 
 
-def mark_stale(updated_at):
-    """Note that part of this answer is old data, so no cache keeps it."""
-    current = state.get()
-    if current:
-        current.meta["source"] = {"status": "stale", "updatedAt": updated_at}
-
-
 def clear_partial():
     """Drop the note when the whole answer is an error, so its body keeps its shape."""
     current = state.get()

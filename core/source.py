@@ -46,24 +46,6 @@ async def forget(key, ttl=STALE_SECONDS):
     await defer(lambda: set_json_if_newer(key, entry, ttl))
 
 
-async def read_parts(key):
-    """The parts kept under one key as ``{name: {"at": ..., "data": ...}}``.
-
-    For data that is fetched in pieces, where each piece has its own age.
-    """
-    entry = await get_json(_store_key(key))
-    parts = (entry or {}).get("data")
-    return {
-        name: part for name, part in (parts if isinstance(parts, dict) else {}).items()
-        if time.time() - part["at"] < STALE_SECONDS
-    }
-
-
-async def write_parts(key, parts, at):
-    """Store all parts at once. ``at`` is when the newest of them was asked for."""
-    await _store(_store_key(key), {"at": at, "data": parts}, STALE_SECONDS, None)
-
-
 async def source(key, producer, ttl=FRESH_SECONDS, stale_ttl=STALE_SECONDS):
     name, key = key, _store_key(key)
     async def load():

@@ -1,12 +1,11 @@
 import json
-import time
 
 import httpx
 import asyncio
 from fastapi import HTTPException
 
-from core.runtime import http_client, mark_partial, mark_stale, remaining
-from core.source import FRESH_SECONDS, forget, read_parts, source, write_parts
+from core.runtime import http_client, mark_partial, remaining
+from core.source import forget, source
 
 from config import Config
 
@@ -14,9 +13,6 @@ PRIVATE_CALENDAR = "submission calendar is private"
 UNKNOWN_USER = "user does not exist"
 # Answers that settle the request. Asking again cannot change them.
 DEFINITE = {403: PRIVATE_CALENDAR, 404: UNKNOWN_USER}
-YEAR_RETRY_CONCURRENCY = 4
-BATCH_SECONDS = 2.5
-RESPONSE_RESERVE = 1.0  # kept back from year retries to build the answer
 MAX_TIMESTAMP = 4102444800  # the year 2100
 REFUSED = ("rate_limited", "rate limit", "throttled", "too many requests")
 
@@ -189,8 +185,6 @@ class LeetCodeAPI:
             base_query, username, validate=LeetCodeAPI._has_base_calendar
         )
         if error:
-            if error == PRIVATE_CALENDAR:
-                await forget(LeetCodeAPI._source_key("years", {"username": username}))
             return None, error
 
         matched = json_data["data"]["matchedUser"]
@@ -248,80 +242,12 @@ class LeetCodeAPI:
 
     @staticmethod
     async def _fetch_years(username, years):
-        """``{year: calendar}``, with None for a year that is missing everywhere.
+        """``{year: calendar}``, with None for a year that failed and has no old copy.
 
-        Every year is stored with its own age, so one that fails falls back to its
-        last good answer and the others stay current. A private calendar or a
-        missing user raises.
+        One request and one store entry per year. A single aliased query is fewer
+        calls, but then one slow or limited year holds up or loses the others.
+        A private calendar or a missing user raises.
         """
-        key = LeetCodeAPI._source_key("years", {"username": username})
-        parts = await read_parts(key)
-        started = time.time()
-        due = [
-            year for year in years
-            if str(year) not in parts or started - parts[str(year)]["at"] >= FRESH_SECONDS
-        ]
-        found = {}
-        if due:
-            try:
-                found = await LeetCodeAPI._ask_for_years(username, due)
-            except HTTPException:
-                await forget(key)
-                raise
-        new = {
-            str(year): {"at": started, "data": calendar}
-            for year, calendar in found.items() if calendar is not None
-        }
-        if new:
-            await write_parts(key, {**parts, **new}, started)
-        for year in due:
-            if str(year) not in new and str(year) in parts:
-                mark_stale(parts[str(year)]["at"])
-        parts.update(new)
-        return {year: parts.get(str(year), {}).get("data") for year in years}
-
-    @staticmethod
-    async def _ask_for_years(username, years):
-        """One aliased query, then only the years it lacks. None marks a missing year."""
-        if len(years) == 1:
-            return await LeetCodeAPI._fetch_years_separately(username, years)
-        fields = "\n".join(f"y{year}: userCalendar(year: {year}) {{ submissionCalendar }}" for year in years)
-        query = (
-            "query getUserYearHeatmaps($username: String!) {\n"
-            f"matchedUser(username: $username) {{\n{fields}\n}}\n}}"
-        )
-        found = dict.fromkeys(years)
-        limited = set()  # asking again for these would only add load
-        try:
-            # One slow year holds up the whole batch, so leave time to ask for the others.
-            data = await asyncio.wait_for(
-                LeetCodeAPI._post(query, {"username": username}), min(BATCH_SECONDS, remaining())
-            )
-        except (HTTPException, asyncio.TimeoutError) as exc:
-            data = {}
-            if isinstance(exc, HTTPException) and exc.status_code == 503:
-                limited.add("*")
-        try:
-            LeetCodeAPI._raise_definite_errors(data)
-        except HTTPException as exc:
-            if exc.status_code in DEFINITE:
-                raise
-            limited |= LeetCodeAPI._failed_fields(data, REFUSED)
-        # An error on one year, a rate limit too, still leaves the others usable.
-        user, failed = LeetCodeAPI._matched_user(data), LeetCodeAPI._failed_fields(data)
-        for year in years:
-            if "*" not in failed and f"y{year}" not in failed:
-                found[year] = LeetCodeAPI._year_calendar(user.get(f"y{year}"))
-        missing = [
-            year for year, calendar in found.items()
-            if calendar is None and not limited & {"*", f"y{year}"}
-        ]
-        if missing:
-            found.update(await LeetCodeAPI._fetch_years_separately(username, missing))
-        return found
-
-    @staticmethod
-    async def _fetch_years_separately(username, years):
         query = """
         query getUserYearHeatmap($username: String!, $year: Int!) {
             matchedUser(username: $username) {
@@ -331,35 +257,22 @@ class LeetCodeAPI:
             }
         }
         """
-        semaphore = asyncio.Semaphore(YEAR_RETRY_CONCURRENCY)
-        settled = []
 
         def decode(data):
             return LeetCodeAPI._year_calendar(LeetCodeAPI._matched_user(data).get("userCalendar"))
 
-        async def fetch(year):
-            async with semaphore:
-                left = remaining() - RESPONSE_RESERVE
-                if settled or left <= 0:
-                    return None
-                try:
-                    data, error = await asyncio.wait_for(LeetCodeAPI._make_request_with_vars(
-                        query, {"username": username, "year": year},
-                        validate=lambda reply: decode(reply) is not None,
-                        # _fetch_years stores the years together.
-                        store=False,
-                    ), left)
-                except asyncio.TimeoutError:
-                    return None
-            if error in DEFINITE.values():
-                settled.append(error)
-            return None if error else decode(data)
-
-        calendars = await asyncio.gather(*(fetch(year) for year in years))
+        results = await asyncio.gather(*(
+            LeetCodeAPI._make_request_with_vars(
+                query, {"username": username, "year": year},
+                validate=lambda reply: decode(reply) is not None,
+            )
+            for year in years
+        ))
+        errors = {error for _data, error in results}
         for status, message in DEFINITE.items():
-            if message in settled:
+            if message in errors:
                 raise HTTPException(status, message)
-        return dict(zip(years, calendars))
+        return {year: None if error else decode(data) for year, (data, error) in zip(years, results)}
 
     @staticmethod
     async def fetch_skill_stats(username):
@@ -428,21 +341,7 @@ class LeetCodeAPI:
         return f"{error.get('message')} {error.get('type')} {error.get('extensions')}".lower()
 
     @staticmethod
-    def _failed_fields(data, markers=("",)):
-        """Fields of matchedUser that errors with one of ``markers`` name.
-
-        "*" stands for an error that covers everything.
-        """
-        failed = set()
-        for error in data.get("errors") or []:
-            error = error if isinstance(error, dict) else {}
-            if any(marker in LeetCodeAPI._error_text(error) for marker in markers):
-                path = error.get("path") or []
-                failed.add(path[1] if len(path) > 1 else "*")
-        return failed
-
-    @staticmethod
-    async def _make_request_with_vars(query, variables, validate=None, store=True):
+    async def _make_request_with_vars(query, variables, validate=None):
         """Return ``(json, None)`` or ``(None, message)``, the contract every caller uses.
 
         Failures raise inside the producer so ``source`` can fall back to stale
@@ -461,7 +360,7 @@ class LeetCodeAPI:
             return data
 
         try:
-            data = await (source(LeetCodeAPI._source_key(query, variables), fetch) if store else fetch())
+            data = await source(LeetCodeAPI._source_key(query, variables), fetch)
         except HTTPException as exc:
             return None, str(exc.detail)
         return data, None
