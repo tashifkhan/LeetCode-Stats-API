@@ -380,6 +380,21 @@ def test_a_definite_answer_for_a_year_ends_the_request(monkeypatch, errors, stat
     assert calls["base"] == 1 and calls["years"] == []
 
 
+@pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
+def test_a_definite_answer_does_not_wait_for_a_slow_year(monkeypatch, errors, status):
+    """Otherwise the deadline ends the request before the base is withdrawn."""
+    redis = _real_app_store(monkeypatch)
+    monkeypatch.setattr(runtime, "REQUEST_BUDGET_SECONDS", 1.0)
+    calls = _leetcode(monkeypatch, years={2023: _reply(errors=errors), 2024: 60})
+    assert _heatmap().status_code == status
+    assert calls["base"] == 1 and _source_entries(redis) == []
+    for key in redis.keys("invalid:*"):
+        redis.delete(key)
+    # LeetCode now refuses everything. The old base must not be served.
+    _leetcode(monkeypatch, base=_reply(503), years={2023: _reply(503), 2024: _reply(503)})
+    assert _heatmap().status_code == 502
+
+
 async def _age(redis, seconds=1000):
     """Make the stored entry old enough to refresh, and let its lease run out."""
     keys = await redis.keys("source:v1:*")
