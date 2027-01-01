@@ -1,7 +1,9 @@
+import asyncio
 from dataclasses import asdict
 
 from fastapi import APIRouter, Query
 
+from core.runtime import clear_partial
 from models.canonical import make_envelope
 from models.stats import StatsResponse
 from services import canonical_mapper
@@ -20,15 +22,18 @@ async def get_stats_svg(
         description="Comma-separated topics to exclude from the topic bars",
     ),
 ):
-    stats_response, error = await fetch_user_stats(username)
+    (stats_response, error), topics = await asyncio.gather(
+        fetch_user_stats(username), canonical_mapper._topics(username)
+    )
     if error:
+        clear_partial()
         return error_svg_response(
             error,
             platform="leetcode",
             username=username,
             theme=theme,
         )
-    data = canonical_mapper.stats_from(stats_response, await canonical_mapper._topics(username))
+    data = canonical_mapper.stats_from(stats_response, topics)
     return stats_svg_response(
         "leetcode",
         username,
@@ -40,9 +45,12 @@ async def get_stats_svg(
 
 @router.get("/{username}/stats")
 async def get_stats(username: str):
-    stats_response, error = await fetch_user_stats(username)
+    (stats_response, error), topics = await asyncio.gather(
+        fetch_user_stats(username), canonical_mapper._topics(username)
+    )
 
     if error:
+        clear_partial()
         error_response = StatsResponse.error("error", error)
         return make_envelope(
             username,
@@ -53,5 +61,5 @@ async def get_stats(username: str):
         )
 
     legacy = asdict(stats_response)
-    data = canonical_mapper.stats_from(stats_response, await canonical_mapper._topics(username))
+    data = canonical_mapper.stats_from(stats_response, topics)
     return make_envelope(username, data, legacy=legacy)

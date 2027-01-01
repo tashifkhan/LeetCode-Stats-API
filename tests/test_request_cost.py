@@ -1,0 +1,682 @@
+"""What a request costs: store calls, upstream calls and time to the response."""
+
+import asyncio
+
+import fakeredis
+import pytest
+from fastapi import APIRouter, FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+from core import cache, middleware, runtime
+from core.runtime import RequestBudgetMiddleware as Budget
+
+
+class FakeRedis:
+    """Counts commands and keeps string values, like the real store."""
+
+    def __init__(self):
+        self.data, self.calls = {}, []
+
+    async def mget(self, keys):
+        self.calls.append(("mget", tuple(keys)))
+        return [self.data.get(key) for key in keys]
+
+    async def get(self, key):
+        self.calls.append(("get", key))
+        return self.data.get(key)
+
+    async def setex(self, key, ttl, value):
+        self.calls.append(("setex", key))
+        self.data[key] = value
+        return True
+
+    async def set(self, key, value, ex=None, nx=False):
+        self.calls.append(("set", key))
+        return True
+
+    async def eval(self, script, numkeys, *args):
+        self.calls.append(("eval", numkeys))
+        return [1, 0, 0]
+
+    def names(self):
+        return [name for name, _ in self.calls]
+
+
+@pytest.fixture
+def store(monkeypatch):
+    fake = FakeRedis()
+    monkeypatch.setattr(cache, "get_redis", lambda: fake)
+    if hasattr(cache, "_oracle_url"):
+        monkeypatch.setattr(cache, "_oracle_url", lambda: None)
+    monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
+    return fake
+
+
+def _app(served):
+    app = FastAPI()
+
+    # Included routers are nested in newer FastAPI versions, like the docs router.
+    files = APIRouter()
+
+    @files.get("/robots.txt")
+    async def robots():
+        return {"real": True}
+
+    app.include_router(files)
+
+    @app.get("/{username}")
+    async def summary(username: str):
+        served.append(username)
+        return {"status": "success", "username": username}
+
+    @app.get("/{username}/profile")
+    async def profile(username: str):
+        served.append(username)
+        if username == "ghost":
+            raise HTTPException(404, "User not found")
+        return {"status": "success", "username": username}
+
+    app.add_middleware(middleware.CacheRateLimitMiddleware, platform="test")
+    app.add_middleware(Budget)
+    return app
+
+
+def test_unknown_path_does_not_mark_the_user_unknown(store):
+    served = []
+    with TestClient(_app(served)) as client:
+        assert client.get("/alice/nope").status_code == 404
+        assert client.get("/alice/profile").status_code == 200
+        assert client.get("/ghost/profile").status_code == 404
+        repeat = client.get("/ghost/profile")
+    assert repeat.headers["x-cache"] == "NEGATIVE-HIT"
+    assert served == ["alice", "ghost"]
+
+
+@pytest.mark.parametrize("path", ["/ads.txt", "/.env", "/wp-login.php", "/sw.js", "/index.html", "/favicon.png"])
+def test_crawler_files_never_reach_the_username_route(store, path):
+    served = []
+    with TestClient(_app(served)) as client:
+        response = client.get(path)
+    assert response.status_code == 404
+    assert "s-maxage=86400" in response.headers["cache-control"]
+    assert served == [] and store.calls == []
+
+
+def test_a_served_file_skips_the_store(store):
+    served = []
+    with TestClient(_app(served)) as client:
+        assert client.get("/robots.txt").json() == {"real": True}
+    assert served == [] and store.calls == []
+
+
+@pytest.mark.parametrize("handle", ["al.ice", "alex.png", "alex.json", "alex.js"])
+def test_dotted_handles_are_looked_up_cached_and_limited(store, monkeypatch, handle):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
+    served = []
+    with TestClient(_app(served)) as client:
+        summary = client.get(f"/{handle}")
+        if not middleware.HANDLES_MAY_HAVE_DOTS:
+            assert summary.status_code == 404 and served == []
+            return
+        assert summary.headers["x-cache"] == "MISS"
+        assert client.get(f"/{handle}").headers["x-cache"] == "HIT"
+        assert client.get(f"/{handle}/profile").headers["x-cache"] == "MISS"
+        assert served == [handle, handle]
+
+        async def refused(*args):
+            return [0, 30, 1]
+
+        store.eval = refused
+        assert client.get(f"/{handle}/other").status_code == 429
+
+
+def test_store_calls_per_hit_and_miss(store, monkeypatch):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
+    with TestClient(_app([])) as client:
+        client.get("/alice/profile")
+        assert store.names() == ["mget", "eval", "setex"]
+        store.calls.clear()
+        assert client.get("/alice/profile").headers["x-cache"] == "HIT"
+        assert store.names() == ["mget"]
+
+
+def test_response_is_sent_before_the_store_write_finishes_in_time(store):
+    events = []
+    write = store.setex
+
+    async def slow_write(key, ttl, value):
+        events.append("write started")
+        await asyncio.sleep(0.02)
+        await write(key, ttl, value)
+        events.append("write finished")
+        return True
+
+    store.setex = slow_write
+
+    async def call():
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                events.append("sent")
+
+        await _app([])({
+            "type": "http", "method": "GET", "path": "/alice/profile", "raw_path": b"/alice/profile",
+            "query_string": b"", "headers": [], "client": ("1.2.3.4", 1), "server": ("test", 80),
+            "scheme": "http", "http_version": "1.1", "root_path": "",
+        }, receive, send)
+        events.append("app returned")
+
+    asyncio.run(call())
+    # Vercel may freeze the instance once the app returns.
+    assert events == ["sent", "write started", "write finished", "app returned"]
+
+
+def test_stalled_deferred_write_is_bounded(monkeypatch):
+    monkeypatch.setattr(runtime, "DEFERRED_GRACE_SECONDS", 0.02)
+
+    async def stalled():
+        await asyncio.sleep(60)
+
+    async def run():
+        current = runtime.RequestState(0.0, None)
+        current.deferred.append(stalled)
+        await asyncio.wait_for(runtime.run_deferred(current), 1)
+        assert current.deferred == []
+
+    asyncio.run(run())
+
+
+def _real_app_store(monkeypatch):
+    """One Redis that runs the scripts, shared by consecutive requests to the real app."""
+    from core import source
+
+    server = fakeredis.FakeServer()
+    monkeypatch.setattr(cache, "get_redis", lambda: fakeredis.FakeAsyncRedis(server=server, decode_responses=True))
+    monkeypatch.setattr(cache, "_oracle_url", lambda: None)
+    monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
+    monkeypatch.setattr(source, "redis_enabled", lambda: True)
+    return fakeredis.FakeRedis(server=server, decode_responses=True)
+
+
+YEARS = {2023: '{"1672531200": 2}', 2024: '{"1704067200": 4}'}
+GOOD = {f"y{year}": {"submissionCalendar": value} for year, value in YEARS.items()}
+ERROR_2023 = [{"message": "timeout", "path": ["matchedUser", "y2023"]}]
+
+
+REAL_CLIENT = runtime.httpx.AsyncClient  # kept, so a test can swap the replies twice
+VALID = object()  # None is a reply worth testing, so it cannot mean "default"
+YEARS = {2023: '{"1672531200": 2}', 2024: '{"1704067200": 4}'}
+PRIVATE = [{"message": "no permission to check the calendar."}]
+MISSING = [{"message": "That user does not exist."}]
+
+
+def _reply(status=200, user=None, errors=None):
+    import httpx
+
+    return httpx.Response(status, json={"data": {"matchedUser": user}, **({"errors": errors} if errors else {})})
+
+
+def _year(value):
+    return _reply(user={"userCalendar": {"submissionCalendar": value}})
+
+
+def _leetcode(monkeypatch, *, base=VALID, years=None):
+    """Answer LeetCode at the transport and record what it was asked.
+
+    ``years`` overrides replies by year: a response, or seconds to stall.
+    """
+    import json
+
+    import httpx
+
+    calls = {"base": 0, "years": []}
+
+    async def handler(request):
+        body = json.loads(request.content)
+        if "getUserYearHeatmap" in body["query"]:
+            year = body["variables"]["year"]
+            calls["years"].append(year)
+            answer = (years or {}).get(year, VALID)
+            if isinstance(answer, (int, float)):
+                await asyncio.sleep(answer)
+                raise httpx.ReadTimeout("slow", request=request)
+            return _year(YEARS[year]) if answer is VALID else answer
+        calls["base"] += 1
+        if isinstance(base, httpx.Response):
+            return base
+        calendar = {"submissionCalendar": "{}", "activeYears": [2023, 2024]} if base is VALID else base
+        return _reply(user={"username": "alice", "userCalendar": calendar})
+
+    monkeypatch.setattr(
+        runtime.httpx, "AsyncClient", lambda **kwargs: REAL_CLIENT(transport=httpx.MockTransport(handler))
+    )
+    return calls
+
+
+def _heatmap(path="/alice/heatmap"):
+    from app import app
+
+    with TestClient(app) as client:
+        return client.get(path)
+
+
+def _total(response):
+    return response.json()["data"]["totalSubmissions"]
+
+
+def _source_entries(redis):
+    """Entries that still hold data. A withdrawn one is kept empty."""
+    keys = [key for key in redis.keys("source:v1:*") if not key.endswith(":lease")]
+    return [key for key in keys if not redis.get(key).endswith('"data":null}')]
+
+
+def _age_all(redis, seconds=1000):
+    import json
+
+    for key in redis.keys("source:v1:*"):
+        if key.endswith(":lease"):
+            redis.delete(key)
+        else:
+            entry = json.loads(redis.get(key))
+            redis.set(key, json.dumps({**entry, "at": entry["at"] - seconds}, separators=(",", ":")))
+
+
+def test_heatmap_asks_once_per_year_and_is_cached(monkeypatch):
+    _real_app_store(monkeypatch)
+    calls = _leetcode(monkeypatch)
+    first, second = _heatmap(), _heatmap()
+    assert _total(first) == 6 and second.headers["x-cache"] == "HIT"
+    assert calls["base"] == 1 and sorted(calls["years"]) == [2023, 2024]
+
+
+@pytest.mark.parametrize("fault", [
+    _reply(500),
+    _reply(429),
+    _reply(errors=[{"message": "Too many requests"}]),
+    _reply(user={"userCalendar": None}),
+    _year("not json"),
+    _year('{"abc": 2}'),
+    _year('{"1672531200": -2}'),
+    _reply(user={"userCalendar": {"submissionCalendar": "{}"}}, errors=[{"message": "timeout"}]),
+    0.05,
+])
+def test_a_failed_year_never_hides_the_others_or_gets_stored(monkeypatch, fault):
+    redis = _real_app_store(monkeypatch)
+    calls = _leetcode(monkeypatch, years={2023: fault})
+    first, second = _heatmap(), _heatmap()
+    for response in (first, second):
+        assert response.status_code == 200 and _total(response) == 4
+        assert response.headers["x-cache"] == "MISS"
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["meta"]["source"]["status"] == "partial"
+    # The good year is stored. The bad one is asked for again.
+    assert sorted(calls["years"]) == [2023, 2023, 2024]
+    assert len(_source_entries(redis)) == 2
+
+
+def test_a_failed_year_falls_back_to_its_own_old_copy(monkeypatch):
+    redis = _real_app_store(monkeypatch)
+    monkeypatch.setitem(YEARS, 2025, '{"1735689600": 8}')
+    _leetcode(monkeypatch)
+    assert _total(_heatmap("/alice/heatmap?view=year&year=2023")) == 2
+    _age_all(redis)
+    # 2023 fails, 2024 is newer than the stored copy, and 2025 is a new year.
+    _leetcode(
+        monkeypatch,
+        base={"submissionCalendar": "{}", "activeYears": [2023, 2024, 2025]},
+        years={2023: _reply(500), 2024: _year('{"1704067200": 9}')},
+    )
+    response = _heatmap()
+    assert _total(response) == 2 + 9 + 8
+    assert response.json()["meta"]["source"]["status"] == "stale"
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("base", [
+    None,
+    {"submissionCalendar": None, "activeYears": [2023]},
+    {"submissionCalendar": '{"abc": 2}', "activeYears": [2023]},
+    {"submissionCalendar": "{}", "activeYears": None},
+])
+def test_a_missing_base_calendar_is_an_error(monkeypatch, base):
+    _real_app_store(monkeypatch)
+    calls = _leetcode(monkeypatch, base=base)
+    for _ in range(2):
+        response = _heatmap()
+        assert response.status_code == 502
+        assert response.headers["cache-control"] == "no-store"
+    assert calls["base"] == 2
+
+
+@pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
+@pytest.mark.parametrize("stored", [True, False])
+def test_a_definite_answer_for_a_year_ends_the_request(monkeypatch, errors, status, stored):
+    """The base calendar can still be stored from when the calendar was public."""
+    redis = _real_app_store(monkeypatch)
+    if stored:
+        _leetcode(monkeypatch, years={2023: _reply(500)})
+        _heatmap()
+        for key in redis.keys("*:lease"):
+            redis.delete(key)
+    _leetcode(monkeypatch, years={2023: _reply(errors=errors)})
+    response = _heatmap()
+    assert response.status_code == status
+    assert response.headers["cache-control"] == "no-store"
+    assert redis.keys("cache:*") == []
+    # Every lookup starts from the base, so the next one has to ask LeetCode,
+    # and an outage cannot bring the old calendar back.
+    for marker in redis.keys("invalid:*"):
+        redis.delete(marker)  # an unknown user is remembered for five minutes
+    calls = _leetcode(monkeypatch, base=_reply(500))
+    assert _heatmap().status_code == 502
+    assert calls["base"] == 1 and calls["years"] == []
+
+
+@pytest.mark.parametrize("errors, status", [(PRIVATE, 403), (MISSING, 404)])
+def test_a_definite_answer_does_not_wait_for_a_slow_year(monkeypatch, errors, status):
+    """Otherwise the deadline ends the request before the base is withdrawn."""
+    redis = _real_app_store(monkeypatch)
+    monkeypatch.setattr(runtime, "REQUEST_BUDGET_SECONDS", 1.0)
+    calls = _leetcode(monkeypatch, years={2023: _reply(errors=errors), 2024: 60})
+    assert _heatmap().status_code == status
+    assert calls["base"] == 1 and _source_entries(redis) == []
+    for key in redis.keys("invalid:*"):
+        redis.delete(key)
+    # LeetCode now refuses everything. The old base must not be served.
+    _leetcode(monkeypatch, base=_reply(503), years={2023: _reply(503), 2024: _reply(503)})
+    assert _heatmap().status_code == 502
+
+
+async def _age(redis, seconds=1000):
+    """Make the stored entry old enough to refresh, and let its lease run out."""
+    keys = await redis.keys("source:v1:*")
+    for lease in [key for key in keys if key.endswith(":lease")]:
+        await redis.delete(lease)
+    key = next(key for key in keys if not key.endswith(":lease"))
+    entry = await cache.get_json(key)
+    await redis.set(key, cache.json.dumps({**entry, "at": entry["at"] - seconds}, separators=(",", ":")))
+    return key
+
+
+async def _fail(source, status):
+    async def fails():
+        raise HTTPException(status, "no")
+
+    current = _request_state()
+    token = runtime.state.set(current)
+    try:
+        return await source.source("k", fails)
+    finally:
+        await runtime.run_deferred(current)
+        runtime.state.reset(token)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_old_data_never_hides_a_definite_answer(monkeypatch, status):
+    from core import source
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        monkeypatch.setattr(source, "redis_enabled", lambda: True)
+        current = _request_state()
+        await _fetch(source, "old", current)
+        await _flush(current)
+        key = await _age(redis)
+        assert await _fail(source, 502) == "old"  # an outage may use old data
+        with pytest.raises(HTTPException) as error:
+            await _fail(source, status)
+        assert error.value.status_code == status
+        # A later outage must not bring it back.
+        assert (await cache.get_json(key))["data"] is None
+        with pytest.raises(HTTPException) as error:
+            await _fail(source, 502)
+        assert error.value.status_code == 502
+
+    asyncio.run(run())
+
+
+def test_a_slower_request_cannot_restore_withdrawn_data(monkeypatch):
+    from core import source
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        monkeypatch.setattr(source, "redis_enabled", lambda: True)
+        slow = _request_state()
+        assert await _fetch(source, "private", slow) == "private"
+        with pytest.raises(HTTPException):
+            await _fail(source, 403)
+        await _flush(slow)
+        for lease in await redis.keys("*:lease"):
+            await redis.delete(lease)
+        with pytest.raises(HTTPException) as error:
+            await _fail(source, 502)
+        assert error.value.status_code == 502
+        # Public again: a later fetch is stored and served as usual.
+        later = _request_state()
+        assert await _fetch(source, "public", later) == "public"
+        await _flush(later)
+        assert await _fetch(source, "unused", _request_state()) == "public"
+
+    asyncio.run(run())
+
+
+def test_an_answer_already_on_its_way_loses_to_a_refusal(monkeypatch):
+    from core import source
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        monkeypatch.setattr(source, "redis_enabled", lambda: True)
+
+        async def slow():
+            with pytest.raises(HTTPException):
+                await _fail(source, 403)
+            await asyncio.sleep(0.01)
+            return "private"
+
+        current = _request_state()
+        token = runtime.state.set(current)
+        try:
+            assert await source.source("k", slow) == "private"
+        finally:
+            await runtime.run_deferred(current)
+            runtime.state.reset(token)
+        key = next(key for key in await redis.keys("source:v1:*") if not key.endswith(":lease"))
+        assert (await cache.get_json(key))["data"] is None
+
+    asyncio.run(run())
+
+
+def test_an_empty_calendar_is_a_valid_answer(monkeypatch):
+    _real_app_store(monkeypatch)
+    _leetcode(monkeypatch, base={"submissionCalendar": "{}", "activeYears": []})
+    first, second = _heatmap(), _heatmap()
+    assert first.status_code == 200 and first.json()["data"]["totalSubmissions"] == 0
+    assert second.headers["x-cache"] == "HIT"
+
+
+@pytest.mark.parametrize("path", ["/ghost", "/ghost/stats"])
+def test_unknown_user_keeps_the_error_shape(store, monkeypatch, path):
+    from app import app
+    from services.client import LeetCodeAPI
+
+    async def missing(query, variables, validate=None):
+        return None, "user does not exist"
+
+    monkeypatch.setattr(LeetCodeAPI, "_make_request_with_vars", staticmethod(missing))
+    with TestClient(app) as client:
+        response = client.get(path)
+    assert response.status_code == 404
+    assert "meta" not in response.json()
+
+
+def test_large_envelopes_keep_the_same_json():
+    import json
+
+    from fastapi.encoders import jsonable_encoder
+
+    from models.canonical import Heatmap, envelope_response, make_envelope
+    from models.canonical.heatmap import HeatDay
+
+    envelope = make_envelope("al\u00e9x", Heatmap(dailyContributions=[HeatDay(date="2024-01-01", count=3, level=1)]))
+    expected = json.dumps(jsonable_encoder(envelope), ensure_ascii=False, separators=(",", ":")).encode()
+    assert envelope_response(envelope).body == expected
+
+
+def test_stored_bodies_are_compressed_and_round_trip():
+    body = b'{"date":"2024-01-01","count":3,"level":1},' * 500
+    stored = cache.encode_body(body)
+    assert cache.decode_body(stored) == body
+    assert len(stored) < len(body) / 10
+
+
+def _real_store(monkeypatch):
+    """A Redis that runs the Lua scripts."""
+    redis = fakeredis.FakeAsyncRedis(decode_responses=True)
+    monkeypatch.setattr(cache, "get_redis", lambda: redis)
+    if hasattr(cache, "_oracle_url"):
+        monkeypatch.setattr(cache, "_oracle_url", lambda: None)
+    return redis
+
+
+def test_rate_limit_script_on_redis(monkeypatch):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
+
+    async def run():
+        redis = _real_store(monkeypatch)
+
+        async def check():
+            result = await rate_limit.check_rate_limits([("ip:x", 3, "ip"), ("handle:y", 2, "handle")], 60)
+            return result.allowed, result.limited_by, result.limit
+
+        assert await check() == (True, None, None)
+        assert await check() == (True, None, None)
+        assert 0 < await redis.ttl("rl:ip:x") <= 60
+        assert await check() == (False, "handle", 2)
+        # The handle backoff answers without charging the handle again.
+        assert await check() == (False, "ip", 3)
+        assert await redis.get("rl:handle:y") == "3"
+        # A blocked IP charges nothing.
+        assert await check() == (False, "ip", 3)
+        assert await redis.get("rl:ip:x") == "4"
+        first = await redis.ttl("backoff:ip:x")
+        await redis.delete("backoff:ip:x")
+        assert await check() == (False, "ip", 3)
+        assert await redis.ttl("backoff:ip:x") > first
+        # A new window clears the strikes.
+        await redis.delete("backoff:ip:x", "rl:ip:x", "backoff:handle:y", "rl:handle:y")
+        assert await check() == (True, None, None)
+        assert await redis.get("violations:ip:x") is None
+
+    asyncio.run(run())
+
+
+def _request_state():
+    import time
+
+    return runtime.RequestState(time.monotonic() + 5, None)
+
+
+async def _fetch(source, value, current):
+    async def produce():
+        return value
+
+    token = runtime.state.set(current)
+    try:
+        return await source.source("k", produce)
+    finally:
+        runtime.state.reset(token)
+
+
+async def _flush(current):
+    token = runtime.state.set(current)
+    try:
+        await runtime.run_deferred(current)
+    finally:
+        runtime.state.reset(token)
+
+
+def test_an_older_deferred_write_keeps_the_newer_entry(monkeypatch):
+    from core import source
+
+    monkeypatch.setattr(source, "redis_enabled", lambda: True)
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        first, second = _request_state(), _request_state()
+        assert await _fetch(source, "old", first) == "old"
+        # The second request finds the lease taken, stops waiting and fetches.
+        assert await _fetch(source, "new", second) == "new"
+        await _flush(second)
+        await _flush(first)
+        keys = [key for key in await redis.keys("source:v1:*") if not key.endswith(":lease")]
+        assert len(keys) == 1
+        assert (await cache.get_json(keys[0]))["data"] == "new"
+        assert 0 < await redis.ttl(keys[0]) <= 3600
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["stalled", "refused"])
+def test_a_failed_write_releases_the_lease(monkeypatch, failure):
+    from core import source
+
+    monkeypatch.setattr(source, "redis_enabled", lambda: True)
+    monkeypatch.setattr(runtime, "DEFERRED_GRACE_SECONDS", 0.4)
+
+    async def broken(*args):
+        if failure == "stalled":
+            await asyncio.sleep(60)
+
+    monkeypatch.setattr(source, "set_json_if_newer", broken)
+
+    async def run():
+        redis = _real_store(monkeypatch)
+        current = _request_state()
+        await _fetch(source, "value", current)
+        assert len(await redis.keys("*:lease")) == 1
+        current.deadline = 0.0  # the request used its whole budget
+        await asyncio.wait_for(_flush(current), 1)
+        assert await redis.keys("*:lease") == []
+
+    asyncio.run(run())
+
+
+def test_telemetry_stays_inside_the_invocation_limit(monkeypatch):
+    import time
+
+    from core import analytics
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.test")
+    monkeypatch.setattr(analytics, "INVOCATION_SECONDS", 0.1)
+    sent = []
+
+    async def stalled(self, payload):
+        sent.append(payload)
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(analytics.AnalyticsMiddleware, "_send_now", stalled)
+
+    async def call(delay):
+        async def app(scope, receive, send):
+            await asyncio.sleep(delay)
+
+        scope = {"type": "http", "method": "GET", "path": "/alice", "query_string": b"", "headers": []}
+        started = time.monotonic()
+        await analytics.AnalyticsMiddleware(app, api="test", wait=True)(scope, None, None)
+        return time.monotonic() - started
+
+    assert asyncio.run(call(0)) < 1
+    assert len(sent) == 1
+    asyncio.run(call(0.15))  # nothing left, so no attempt
+    assert len(sent) == 1

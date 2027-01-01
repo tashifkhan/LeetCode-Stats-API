@@ -183,9 +183,16 @@ async def build_profile(username: str) -> Profile:
     return profile_from(_loaded(await LeetCodeService.get_user_profile(username)), username)
 
 
-async def build_stats(username: str) -> Stats:
-    response = _loaded(await LeetCodeService.get_user_stats(username))
-    return stats_from(response, await _topics(username))
+async def _no_topics() -> List[TopicCount]:
+    return []
+
+
+async def build_stats(username: str, include_topics: bool = True) -> Stats:
+    result, topics = await asyncio.gather(
+        LeetCodeService.get_user_stats(username),
+        _topics(username) if include_topics else _no_topics(),
+    )
+    return stats_from(_loaded(result), topics)
 
 
 async def build_contests(username: str) -> Contests:
@@ -213,9 +220,9 @@ def summary_from(card: Card) -> Summary:
     )
 
 
-async def build_card(username: str) -> Card:
+async def build_card(username: str, include_topics: bool = True) -> Card:
     """Fetch every section and compose the full canonical card."""
     profile, stats, contests, heatmap, badges = await asyncio.gather(
-        build_profile(username), build_stats(username), build_contests(username), build_heatmap(username), build_badges(username))
+        build_profile(username), build_stats(username, include_topics), build_contests(username), build_heatmap(username), build_badges(username))
     return Card(username=username, profile=profile, stats=stats, contests=contests,
                 rating=rating_from(contests), heatmap=heatmap, badges=badges)
